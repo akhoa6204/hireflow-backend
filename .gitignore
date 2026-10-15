@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env
+*.log
+
+# Local configuration and generated demo artifacts
+.env.*
+!.env.example
+.DS_Store
+/output/
+/audit/
+/VALIDATION.txt
