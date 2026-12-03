@@ -31,23 +31,9 @@ import {
   localSampleDocumentsEnabled,
 } from "../common/demo-document";
 import { cvContentType, PDF_MIME } from "../common/cv-content";
+import { cloudConfig, cvLimit, storeCv } from "../common/cv-storage";
 import type { Response } from "express";
 
-function cloudConfig() {
-  requireThat(
-    process.env.CLOUDINARY_CLOUD_NAME &&
-      process.env.CLOUDINARY_API_KEY &&
-      process.env.CLOUDINARY_API_SECRET,
-    "Cloudinary not configured",
-  );
-  cloud.config({
-    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-    api_key: process.env.CLOUDINARY_API_KEY,
-    api_secret: process.env.CLOUDINARY_API_SECRET,
-    secure: true,
-  });
-}
-const cvLimit = 5 * 1024 * 1024;
 function sendPrivateCv(
   res: Response,
   bytes: Buffer,
@@ -157,33 +143,8 @@ export class SourcesService {
     private g: GoogleService,
     private intake: IntakeService,
   ) {}
-  async store(r: Intake, name: string, mime: string, buf: Buffer) {
-    requireThat(buf.length > 0 && buf.length <= cvLimit, "CV size invalid");
-    const mimeType = cvContentType(name, buf);
-    requireThat(mimeType, "CV format invalid");
-    cloudConfig();
-    const sha = createHash("sha256").update(buf).digest("hex");
-    const key = `hireflow/${r.id}/${sha}`;
-    await new Promise<void>((resolve, reject) => {
-      const stream = cloud.uploader.upload_stream(
-        {
-          public_id: key,
-          resource_type: "raw",
-          type: "authenticated",
-          overwrite: false,
-        },
-        (err, result) =>
-          err ? reject(new Error("CV upload failed")) : resolve(),
-      );
-      stream.end(buf);
-    });
-    return {
-      storageKey: key,
-      fileName: name,
-      mimeType,
-      size: buf.length,
-      sha256: sha,
-    };
+  async store(r: Intake, name: string, _mime: string, buf: Buffer) {
+    return storeCv(r.id, name, buf);
   }
   async process(r: Intake, jg: string, attachmentIndex?: number) {
     const a = await this.repository.googleAccount.findUnique({

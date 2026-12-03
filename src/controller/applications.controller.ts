@@ -7,7 +7,11 @@ import {
   Body,
   Param,
   Query,
+  UploadedFile,
+  UseInterceptors,
 } from "@nestjs/common";
+import { FileInterceptor } from "@nestjs/platform-express";
+import { cvLimit } from "../common/cv-storage";
 import { User } from "@prisma/client";
 import { Actor, Roles } from "../common/core";
 import { ApplicationsService } from "../service/applications.service";
@@ -25,6 +29,17 @@ export class ApplicationsController {
     q: any,
   ) {
     return this.service.list(u, q);
+  }
+
+  @Roles("HR_LEAD", "RECRUITER")
+  @Post("applications")
+  @UseInterceptors(FileInterceptor("cv", { limits: { fileSize: cvLimit, fields: 6 } }))
+  create(
+    @Actor() u: User,
+    @Body() body: unknown,
+    @UploadedFile() cv?: { originalname: string; buffer: Buffer },
+  ) {
+    return this.service.create(u, body, cv);
   }
 
   @Get("applications/:id")
