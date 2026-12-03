@@ -1,5 +1,7 @@
 # HireFlow ATS v1.0 — Backend
 
+> Local development note: the internal documentation, test suites and helper scripts are kept separately. The demo and test commands below require those local files.
+
 ![HireFlow — Recruitment simplified.](../hireflow-frontend/public/branding/hireflow-logo-with-tagline.svg)
 
 NestJS 10, TypeScript, PostgreSQL 16 and Prisma 6. The frontend lives in the sibling `hireflow-frontend` checkout. See the [completion report](audit/FINAL_COMPLETION_REPORT.md) and [traceability matrix](audit/REQUIREMENTS_TRACEABILITY_MATRIX.md) for current evidence and open requirements.
