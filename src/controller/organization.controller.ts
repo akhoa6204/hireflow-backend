@@ -1,0 +1,113 @@
+import { Controller, Delete, Get, Patch, Post, Put, Body, Param, Query } from "@nestjs/common";
+import { User } from "@prisma/client";
+import { Actor, Roles } from "../common/core";
+import { OrganizationService } from "../service/organization.service";
+
+@Controller()
+export class OrganizationController {
+  constructor(private readonly service: OrganizationService) {}
+
+  @Roles("ADMIN", "HR_LEAD")
+  @Get("users")
+  list(
+    @Actor()
+    u: User,
+    @Query()
+    q: any,
+  ) {
+    return this.service.list(u, q);
+  }
+
+  @Get("groups")
+  groups(
+    @Actor()
+    u: User,
+  ) {
+    return this.service.groups(u);
+  }
+
+  @Roles("ADMIN", "HR_LEAD")
+  @Get("users/:id")
+  userDetail(@Actor() actor: User, @Param("id") userId: string) {
+    return this.service.userDetail(actor, userId);
+  }
+
+  @Get("groups/:id")
+  groupDetail(@Actor() actor: User, @Param("id") groupId: string) {
+    return this.service.groupDetail(actor, groupId);
+  }
+
+  @Roles("ADMIN")
+  @Patch("users/:id")
+  updateUser(@Actor() actor: User, @Param("id") userId: string, @Body() body: unknown) {
+    return this.service.updateUser(actor, userId, body);
+  }
+
+  @Roles("ADMIN", "HR_LEAD")
+  @Post("users/:id/handover")
+  handover(@Actor() actor: User, @Param("id") userId: string, @Body() body: unknown) {
+    return this.service.handover(actor, userId, body);
+  }
+
+  @Roles("ADMIN", "HR_LEAD")
+  @Delete("groups/:id/members/:userId")
+  removeMember(@Actor() actor: User, @Param("id") groupId: string, @Param("userId") userId: string) {
+    return this.service.removeMember(actor, groupId, userId);
+  }
+
+  @Roles("ADMIN")
+  @Post("groups")
+  create(
+    @Body()
+    b: any,
+  ) {
+    return this.service.create(b);
+  }
+
+  @Roles("ADMIN", "HR_LEAD")
+  @Put("groups/:id/members/:uid")
+  async member(
+    @Actor()
+    u: User,
+    @Param("id")
+    g: string,
+    @Param("uid")
+    uid: string,
+  ) {
+    return this.service.member(u, g, uid);
+  }
+
+  @Roles("ADMIN", "HR_LEAD")
+  @Post("users/invitations")
+  async invite(
+    @Actor()
+    u: User,
+    @Body()
+    b: any,
+  ) {
+    return this.service.invite(u, b);
+  }
+
+  @Roles("ADMIN")
+  @Post("users/:id/deactivate")
+  async deactivate(
+    @Actor()
+    u: User,
+    @Param("id")
+    uid: string,
+  ) {
+    return this.service.deactivate(u, uid);
+  }
+
+  @Roles("ADMIN")
+  @Post("users/:id/reactivate")
+  reactivate(@Actor() actor: User, @Param("id") userId: string) {
+    return this.service.reactivate(actor, userId);
+  }
+
+  @Roles("ADMIN")
+  @Get("reports/accounts")
+  async accounts(@Query("summary") summary?: string) {
+    return this.service.accounts(summary === "true");
+  }
+}
