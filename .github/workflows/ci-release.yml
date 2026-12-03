@@ -144,6 +144,10 @@ jobs:
           docker push "$IMAGE:sha-$GITHUB_SHA" | tee push.log
           digest=$(sed -n 's/.*digest: \(sha256:[a-f0-9]\{64\}\).*/\1/p' push.log)
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker pull --platform linux/amd64 "$IMAGE@$digest"
+          read -r platform revision < <(docker image inspect "$IMAGE@$digest" --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}')
+          test "$platform" = linux/amd64
+          test "$revision" = "$GITHUB_SHA"
           if [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]]; then
             docker buildx imagetools create --prefer-index=false --tag "$IMAGE:production" "$IMAGE@$digest"
             actual=$(docker buildx imagetools inspect "$IMAGE:production" --format '{{json .Manifest.Digest}}' | tr -d '"')
