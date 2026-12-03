@@ -1,10 +1,9 @@
-FROM node:22-bookworm-slim AS base
+FROM node:24-trixie-slim AS build
 WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates openssl \
     && rm -rf /var/lib/apt/lists/*
 
-FROM base AS build
 ENV PRISMA_SKIP_POSTINSTALL_GENERATE=true
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -17,13 +16,21 @@ RUN npm run build \
     && npm prune --omit=dev --no-audit --no-fund \
     && test -f node_modules/.prisma/client/index.js
 
-FROM base AS runtime
-ENV NODE_ENV=production PORT=3000 HOST=0.0.0.0
-COPY --from=build --chown=node:node /app/node_modules ./node_modules
-COPY --from=build --chown=node:node /app/dist ./dist
-COPY --from=build --chown=node:node /app/bootstrap ./bootstrap
-COPY --chown=node:node prisma/schema.prisma ./prisma/schema.prisma
-COPY --chown=node:node prisma/migrations ./prisma/migrations
-USER node
+FROM debian:trixie-slim AS runtime
+WORKDIR /app
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3t64 libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /home/node \
+    && chown 1000:1000 /home/node
+COPY --from=build /usr/local/bin/node /usr/local/bin/node
+ENV NODE_ENV=production PORT=3000 HOST=0.0.0.0 HOME=/home/node
+COPY --from=build --chown=1000:1000 /app/node_modules ./node_modules
+COPY --from=build --chown=1000:1000 /app/dist ./dist
+COPY --from=build --chown=1000:1000 /app/bootstrap ./bootstrap
+COPY --chown=1000:1000 prisma/schema.prisma ./prisma/schema.prisma
+COPY --chown=1000:1000 prisma/migrations ./prisma/migrations
+USER 1000:1000
 EXPOSE 3000
 CMD ["node", "dist/main.js"]

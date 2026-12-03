@@ -20,7 +20,7 @@ docker exec "$db" pg_isready -h 127.0.0.1 -U postgres
 docker run -d --network "$network" --name "$api" \
   -e "DATABASE_URL=postgresql://postgres:local-ci-only@$db:5432/postgres" \
   -e JWT_SECRET=ci-fixture-only-not-used-in-production "${1:-hireflow-backend:ci}" \
-  sh -ec 'test ! -e .env && test ! -e .env.production && test "$(id -u)" -ne 0 && ./node_modules/.bin/prisma migrate deploy && exec node dist/main.js' >/dev/null
+  sh -ec 'test ! -e .env && test ! -e .env.production && ! command -v npm && test "$(id -u)" -ne 0 && ./node_modules/.bin/prisma migrate deploy && exec node dist/main.js' >/dev/null
 for i in {1..45}; do
   if docker exec "$api" node -e 'fetch("http://127.0.0.1:3000/api/v1/health").then(async r=>{if(!r.ok||(await r.json()).status!=="ok")process.exitCode=1}).catch(()=>{process.exitCode=1})' 2>/dev/null; then
     exit 0
