@@ -1,0 +1,159 @@
+name: Backend CI and image release
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  IMAGE: ghcr.io/akhoa6204/hireflow-backend
+jobs:
+  quality:
+    name: Backend quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: hireflow
+          POSTGRES_PASSWORD: local-ci-only
+          POSTGRES_DB: hireflow_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U hireflow -d hireflow_test"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://hireflow:local-ci-only@127.0.0.1:5432/hireflow_test?schema=public
+      JWT_SECRET: ci-fixture-only-not-used-in-production
+      TOKEN_ENCRYPTION_KEY: '0000000000000000000000000000000000000000000000000000000000000000'
+      APP_ORIGIN: http://localhost:5173
+      DEMO_REFERENCE_DATE: '2026-12-01'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run db:generate
+      - run: npm run db:validate
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm run db:migrate:deploy
+      - run: node scripts/with-local-db.cjs hireflow_test npm run db:seed:demo
+      - run: npm run test:integration
+  dependencies:
+    name: Backend dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - name: Audit all npm dependencies
+        run: npm audit --json > npm-audit.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: npm-audit-report
+          path: npm-audit.json
+
+  image:
+    name: AMD64 image verification
+    needs: quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: hireflow-backend:ci
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test
+        run: bash deploy/check-image.sh
+      - name: Scan image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: hireflow-backend:ci
+          scanners: vuln
+          format: json
+          output: trivy.json
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: '0'
+      - name: Enforce image security gate
+        run: |
+          jq -e '(.Results | type == "array") and (.Results | length > 0)' trivy.json >/dev/null
+          jq -r '[.Results[] | .Vulnerabilities[]?] | group_by(.Severity)[] | "\(.[0].Severity): \(length)"' trivy.json
+          jq -e '[.Results[] | .Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")] | length == 0' trivy.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trivy-image-report
+          path: trivy.json
+      - name: Save verified image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: docker save hireflow-backend:ci | gzip -1 > image.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          name: verified-image
+          path: image.tar.gz
+          retention-days: 1
+
+  release:
+    name: Publish production image
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [image, dependencies]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: backend-production-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-image
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push verified image and promote current main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          docker load -i image.tar.gz
+          docker tag hireflow-backend:ci "$IMAGE:sha-$GITHUB_SHA"
+          docker push "$IMAGE:sha-$GITHUB_SHA" | tee push.log
+          digest=$(sed -n 's/.*digest: \(sha256:[a-f0-9]\{64\}\).*/\1/p' push.log)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker pull --platform linux/amd64 "$IMAGE@$digest"
+          read -r platform revision < <(docker image inspect "$IMAGE@$digest" --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}')
+          test "$platform" = linux/amd64
+          test "$revision" = "$GITHUB_SHA"
+          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]]; then
+            docker buildx imagetools create --prefer-index=false --tag "$IMAGE:production" "$IMAGE@$digest"
+            actual=$(docker buildx imagetools inspect "$IMAGE:production" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            test "$actual" = "$digest"
+            echo "Promoted production" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Main advanced. SHA tag published without promotion." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          printf '\n- Commit: `%s`\n- Image: `%s@%s`\n' "$GITHUB_SHA" "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"

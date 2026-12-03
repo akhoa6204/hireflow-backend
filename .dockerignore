@@ -1,0 +1,15 @@
+**
+!package.json
+!package-lock.json
+!nest-cli.json
+!tsconfig.json
+!src/
+!src/**
+!prisma/
+!prisma/schema.prisma
+!prisma/seed.ts
+!prisma/migrations/
+!prisma/migrations/**
+**/.env*
+**/.npmrc
+**/.DS_Store

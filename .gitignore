@@ -16,3 +16,16 @@ dist/
 /integration/
 /test/
 /scripts/
+
+!.env.production.example
+
+# Only the automated CI tests and their isolated database runner.
+!/test/
+/test/*
+!/test/*.test.ts
+!/integration/
+/integration/*
+!/integration/*.test.cjs
+!/scripts/
+/scripts/*
+!/scripts/with-local-db.cjs
