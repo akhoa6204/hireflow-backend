@@ -1,8 +1,6 @@
-FROM node:24-trixie-slim AS build
+FROM node:24-alpine3.24@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bbddb68061a4c AS build
 WORKDIR /app
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates openssl \
-    && rm -rf /var/lib/apt/lists/*
+RUN apk add --no-cache openssl
 
 ENV PRISMA_SKIP_POSTINSTALL_GENERATE=true
 COPY package.json package-lock.json ./
@@ -16,14 +14,12 @@ RUN npm run build \
     && npm prune --omit=dev --no-audit --no-fund \
     && test -f node_modules/.prisma/client/index.js
 
-FROM debian:trixie-slim AS runtime
+FROM alpine:3.24 AS runtime
 WORKDIR /app
-RUN apt-get update \
-    && apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3t64 libstdc++6 \
-    && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /home/node \
-    && chown 1000:1000 /home/node
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates libssl3 libcrypto3 libstdc++ \
+    && addgroup -g 1000 node \
+    && adduser -D -u 1000 -G node node
 COPY --from=build /usr/local/bin/node /usr/local/bin/node
 ENV NODE_ENV=production PORT=3000 HOST=0.0.0.0 HOME=/home/node
 COPY --from=build --chown=1000:1000 /app/node_modules ./node_modules

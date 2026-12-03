@@ -8,5 +8,5 @@
 ## Cập nhật bảo mật backend
 
 - Nâng NestJS và Google APIs, vá dependency Prisma CLI trong lockfile và giữ nguyên các migration hiện có.
-- Image production dùng Node.js 24 trên Debian 13, tách npm và công cụ build khỏi runtime.
+- Image production dùng Node.js 24 trên Alpine 3.24, tách npm và công cụ build khỏi runtime.
 - CI lưu báo cáo npm và Trivy. Bản có phát hiện High hoặc Critical trong image, kể cả lỗ hổng chưa có bản vá, không được phát hành.
