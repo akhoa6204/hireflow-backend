@@ -1,0 +1,64 @@
+name: hireflow-prod
+
+services:
+  backend:
+    image: hireflow-backend:1.0
+    platform: linux/amd64
+    pull_policy: never
+    restart: unless-stopped
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["sh", "-ec", "./node_modules/.bin/prisma migrate deploy && exec node dist/main.js"]
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-3000}:3000"
+    environment:
+      DATABASE_URL: "postgresql://hireflow:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/hireflow?schema=public"
+      APP_ORIGIN: "${APP_ORIGIN:?Set APP_ORIGIN}"
+      JWT_SECRET: "${JWT_SECRET:?Set JWT_SECRET}"
+      TOKEN_ENCRYPTION_KEY: "${TOKEN_ENCRYPTION_KEY:?Set TOKEN_ENCRYPTION_KEY}"
+      SYNC_ENABLED: "${SYNC_ENABLED:-false}"
+      CALENDAR_SYNC_ENABLED: "${CALENDAR_SYNC_ENABLED:-false}"
+      GOOGLE_CLIENT_ID: "${GOOGLE_CLIENT_ID:-}"
+      GOOGLE_CLIENT_SECRET: "${GOOGLE_CLIENT_SECRET:-}"
+      GOOGLE_REDIRECT_URI: "${GOOGLE_REDIRECT_URI:-}"
+      CLOUDINARY_CLOUD_NAME: "${CLOUDINARY_CLOUD_NAME:-}"
+      CLOUDINARY_API_KEY: "${CLOUDINARY_API_KEY:-}"
+      CLOUDINARY_API_SECRET: "${CLOUDINARY_API_SECRET:-}"
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-587}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASS: "${SMTP_PASS:-}"
+      SMTP_FROM: "${SMTP_FROM:-}"
+      COMPANY_NAME: "${COMPANY_NAME:-HireFlow}"
+      COMPANY_ADDRESS: "${COMPANY_ADDRESS:-}"
+      COMPANY_PHONE: "${COMPANY_PHONE:-}"
+      COMPANY_WEBSITE: "${COMPANY_WEBSITE:-}"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/v1/health',{signal:AbortSignal.timeout(3000)}).then(r=>{if(!r.ok)process.exitCode=1}).catch(()=>{process.exitCode=1})"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  postgres:
+    image: hireflow-postgres:16
+    platform: linux/amd64
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: hireflow
+      POSTGRES_USER: hireflow
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+
+volumes:
+  pgdata:
