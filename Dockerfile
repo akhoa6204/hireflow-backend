@@ -12,7 +12,7 @@ RUN npm run db:generate
 COPY nest-cli.json tsconfig.json ./
 COPY src ./src
 RUN npm run build \
-    && ./node_modules/.bin/tsc prisma/seed.ts --target ES2022 --module commonjs --esModuleInterop --strict --skipLibCheck --outDir bootstrap \
+    && ./node_modules/.bin/tsc --ignoreConfig prisma/seed.ts --types node --target ES2022 --module commonjs --esModuleInterop --strict --skipLibCheck --outDir bootstrap \
     && npm prune --omit=dev --no-audit --no-fund \
     && test -f node_modules/.prisma/client/index.js
 
