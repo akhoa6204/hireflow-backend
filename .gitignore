@@ -10,3 +10,9 @@ dist/
 /output/
 /audit/
 /VALIDATION.txt
+
+# Local development support
+/docs/
+/integration/
+/test/
+/scripts/
