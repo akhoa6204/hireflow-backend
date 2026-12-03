@@ -1,10 +1,13 @@
-import { Injectable } from "@nestjs/common";
+import { randomUUID } from "crypto";
+import { Injectable, Logger } from "@nestjs/common";
 import { User, AppStatus, Prisma } from "@prisma/client";
 import { z } from "zod";
-import { parse, id, text, page, requireThat, appAccess } from "../common/core";
+import { parse, id, text, page, requireThat, appAccess, assigned } from "../common/core";
 
 import { ApplicationsRepository } from "../repo/applications.repository";
 import { addVietnamCalendarMonths } from "../common/retention";
+
+import { removeCv, storeCv } from "../common/cv-storage";
 
 const terminal: AppStatus[] = ["HIRED", "REJECTED", "WITHDRAWN"];
 export const next: Partial<Record<AppStatus, AppStatus[]>> = {
@@ -168,6 +171,90 @@ export class IntakeService {
 export class ApplicationsService {
   constructor(private readonly repository: ApplicationsRepository) {}
 
+  async create(
+    u: User,
+    body: unknown,
+    cv?: { originalname: string; buffer: Buffer },
+  ) {
+    const input = parse(z.object({
+      jobGroupId: id,
+      fullName: z.string().trim().min(1, "Nhập họ tên ứng viên.").max(200),
+      email: z.string().trim().email("Nhập email hợp lệ.").max(254).toLowerCase(),
+      phone: z.string().trim().max(40).optional(),
+      source: z.enum(["ZALO", "FACEBOOK", "MANUAL"]),
+      note: z.string().trim().max(2000).optional(),
+    }), body);
+    const allocation = await assigned(this.repository, u, input.jobGroupId);
+    requireThat(allocation.job.status === "OPEN", "Vị trí tuyển dụng đã đóng.", "conflict");
+    const intakeId = randomUUID();
+    const document = cv && await storeCv(intakeId, cv.originalname, cv.buffer);
+    try {
+      return await this.repository.transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "Job" WHERE id=${allocation.jobId}::uuid FOR UPDATE`;
+        const group = await assigned(tx, u, input.jobGroupId);
+        requireThat(group.job.status === "OPEN", "Vị trí tuyển dụng đã đóng.", "conflict");
+        const candidate = await tx.candidate.upsert({
+          where: { normalizedEmail: input.email },
+          create: {
+            fullName: input.fullName,
+            normalizedEmail: input.email,
+            phone: input.phone || undefined,
+          },
+          update: {},
+        });
+        requireThat(
+          !(await tx.application.findUnique({
+            where: { candidateId_jobId: { candidateId: candidate.id, jobId: group.jobId } },
+            select: { id: true },
+          })),
+          "Email này đã có hồ sơ ứng tuyển cho vị trí đã chọn.",
+          "conflict",
+        );
+        requireThat(
+          await tx.application.count({ where: { jobGroupId: group.id, status: "HIRED" } }) < group.quota,
+          "Nhóm đã tuyển đủ chỉ tiêu cho vị trí này.",
+          "conflict",
+        );
+        return tx.application.create({
+          data: {
+            candidateId: candidate.id,
+            jobId: group.jobId,
+            jobGroupId: group.id,
+            ownerId: u.id,
+            status: "SCREENING",
+            histories: {
+              create: { to: "SCREENING", actorId: u.id, reason: "Tạo hồ sơ ứng tuyển thủ công" },
+            },
+            intakes: {
+              create: {
+                id: intakeId,
+                source: input.source,
+                sourceKey: `manual:${intakeId}`,
+                externalRef: intakeId,
+                sourceOwnerId: u.id,
+                sourceGroupId: group.groupId,
+                selectedJobGroupId: group.id,
+                status: "IMPORTED",
+                payload: input.note ? { manualNote: input.note } : undefined,
+              },
+            },
+            documents: document ? {
+              create: { ...document, source: input.source, version: 1 },
+            } : undefined,
+          },
+          select: { id: true },
+        });
+      });
+    } catch (error) {
+      if (document) {
+        await removeCv(document.storageKey).catch(() => {
+          Logger.warn(`Không thể dọn tệp CV ${document.storageKey}`, ApplicationsService.name);
+        });
+      }
+      throw error;
+    }
+  }
+
   async list(
     u: User,
 
@@ -294,6 +381,8 @@ export class ApplicationsService {
       return {
         ...intake,
         customAnswers: Array.isArray(answers) ? answers : [],
+        manualNote: payload && typeof payload === "object" && !Array.isArray(payload)
+          && typeof payload.manualNote === "string" ? payload.manualNote : undefined,
       };
     });
     return { ...application, intakes, sharedPhone };

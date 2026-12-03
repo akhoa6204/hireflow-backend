@@ -5,6 +5,10 @@ import { Db } from "../common/core";
 export class ApplicationsRepository {
   constructor(private readonly db: Db) {}
 
+  get jobGroup() {
+    return this.db.jobGroup;
+  }
+
   get candidate() {
     return this.db.candidate;
   }

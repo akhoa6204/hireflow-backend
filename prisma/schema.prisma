@@ -41,6 +41,9 @@ enum Source {
   GMAIL
   GOOGLE_FORMS
   TALENT_REINVITE
+  ZALO
+  FACEBOOK
+  MANUAL
 }
 enum IntakeStatus {
   PENDING_REVIEW
