@@ -1,0 +1,436 @@
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+  url = env("DATABASE_URL")
+}
+enum Role {
+  ADMIN
+  HR_LEAD
+  RECRUITER
+}
+enum UserStatus {
+  INVITED
+  ACTIVE
+  SUSPENDED
+  DEACTIVATED
+}
+enum JobStatus {
+  DRAFT
+  OPEN
+  ON_HOLD
+  CLOSED
+  ARCHIVED
+}
+enum AppStatus {
+  SCREENING
+  INTERVIEW
+  EVALUATION
+  OFFER
+  HIRED
+  REJECTED
+  WITHDRAWN
+}
+enum ConnectionStatus {
+  CONNECTED
+  DISCONNECTED
+  ERROR
+}
+enum Source {
+  GMAIL
+  GOOGLE_FORMS
+  TALENT_REINVITE
+}
+enum IntakeStatus {
+  PENDING_REVIEW
+  PROCESSING
+  RETRY
+  EXCEPTION
+  IMPORTED
+  DUPLICATE
+  IGNORED
+}
+enum FormMode {
+  SINGLE_JOB
+  MULTIPLE_JOBS
+}
+enum InterviewStatus {
+  PENDING
+  SCHEDULED
+  COMPLETED
+  CANCELLED
+  ERROR
+}
+enum InterviewMode {
+  ONLINE
+  OFFLINE
+}
+enum AttendeeType {
+  CANDIDATE
+  INTERVIEWER
+  ORGANIZER
+}
+enum Rsvp {
+  ACCEPTED
+  DECLINED
+  TENTATIVE
+  NEEDS_ACTION
+}
+enum Recommendation {
+  STRONG_HIRE
+  HIRE
+  CONSIDER
+  NO_HIRE
+}
+enum TemplateScope {
+  GROUP
+  PERSONAL
+}
+enum ProposalStatus {
+  PENDING
+  APPROVED
+  DECLINED
+}
+enum OperationStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  RETRY
+  UNKNOWN
+  FAILED
+}
+model Group {
+ id String @id @default(uuid()) @db.Uuid
+ name String @unique
+ users User[]
+ jobGroups JobGroup[]
+ templates Template[]
+}
+model User {
+ id String @id @default(uuid()) @db.Uuid
+ email String @unique
+ fullName String
+ passwordHash String?
+ role Role
+ status UserStatus @default(INVITED)
+ groupId String? @db.Uuid
+ group Group? @relation(fields:[groupId], references:[id])
+ jobs Job[]
+ assignments JobAssignment[]
+ applications Application[]
+ google GoogleAccount?
+ invitations Invitation[]
+ sessions Session[]
+ histories StatusHistory[]
+ proposals DecisionProposal[] @relation("Proposer")
+ reviews DecisionProposal[] @relation("Reviewer")
+ templates Template[]
+ intakes Intake[]
+ interviews Interview[]
+ createdAt DateTime @default(now())
+ updatedAt DateTime @updatedAt
+ @@index([groupId,role,status])
+}
+model Invitation {
+ id String @id @default(uuid()) @db.Uuid
+ userId String @db.Uuid
+ user User @relation(fields:[userId],references:[id])
+ tokenHash String @unique
+ expiresAt DateTime
+ usedAt DateTime?
+ revokedAt DateTime?
+}
+model Session {
+ id String @id @default(uuid()) @db.Uuid
+ userId String @db.Uuid
+ user User @relation(fields:[userId],references:[id])
+ tokenHash String @unique
+ expiresAt DateTime
+ revokedAt DateTime?
+}
+model Job {
+ id String @id @default(uuid()) @db.Uuid
+ code String @unique
+ ownerId String @db.Uuid
+ owner User @relation(fields:[ownerId],references:[id])
+ title String
+ department String
+ description String
+ skills Json
+ level String
+ headcount Int
+ deadline DateTime?
+ status JobStatus @default(DRAFT)
+ groups JobGroup[]
+ applications Application[]
+ createdAt DateTime @default(now())
+ updatedAt DateTime @updatedAt
+}
+model JobGroup {
+ id String @id @default(uuid()) @db.Uuid
+ jobId String @db.Uuid
+ groupId String @db.Uuid
+ job Job @relation(fields:[jobId],references:[id])
+ group Group @relation(fields:[groupId],references:[id])
+ quota Int
+ active Boolean @default(true)
+ assignments JobAssignment[]
+ applications Application[]
+ mappings FormMapping[]
+ @@unique([jobId,groupId])
+}
+model JobAssignment {
+ id String @id @default(uuid()) @db.Uuid
+ jobGroupId String @db.Uuid
+ userId String @db.Uuid
+ jobGroup JobGroup @relation(fields:[jobGroupId],references:[id])
+ user User @relation(fields:[userId],references:[id])
+ active Boolean @default(true)
+ @@unique([jobGroupId,userId])
+}
+model GoogleAccount {
+ id String @id @default(uuid()) @db.Uuid
+ userId String @unique @db.Uuid
+ user User @relation(fields:[userId],references:[id])
+ googleSubject String @unique
+ email String
+ accessTokenEnc String?
+ refreshTokenEnc String?
+ expiresAt DateTime?
+ scopes String[]
+ status ConnectionStatus
+ mailCheckpoint String?
+ mailQuery String?
+ forms GoogleForm[]
+ emails EmailMessage[]
+ interviews Interview[]
+}
+model GoogleForm {
+ id String @id @default(uuid()) @db.Uuid
+ googleAccountId String @db.Uuid
+ googleAccount GoogleAccount @relation(fields:[googleAccountId],references:[id])
+ externalId String @unique
+ title String
+ responseUrl String?
+ mode FormMode
+ fieldMapping Json
+ status ConnectionStatus
+ checkpoint DateTime?
+ lastSyncAt DateTime?
+ lastError String?
+ mappings FormMapping[]
+}
+model FormMapping {
+ id String @id @default(uuid()) @db.Uuid
+ formId String @db.Uuid
+ form GoogleForm @relation(fields:[formId],references:[id])
+ optionValue String
+ jobGroupId String @db.Uuid
+ jobGroup JobGroup @relation(fields:[jobGroupId],references:[id])
+ @@unique([formId,optionValue])
+}
+model EmailMessage {
+ id String @id @default(uuid()) @db.Uuid
+ googleAccountId String @db.Uuid
+ googleAccount GoogleAccount @relation(fields:[googleAccountId],references:[id])
+ externalId String
+ threadId String
+ rfcMessageId String?
+ inReplyTo String?
+ referencesHeader String?
+ sender String
+ recipients String[]
+ subject String
+ body String?
+ direction String
+ classification String
+ receivedAt DateTime
+ attachmentMetadata Json?
+ applicationId String? @db.Uuid
+ application Application? @relation(fields:[applicationId],references:[id])
+ @@unique([googleAccountId,externalId])
+ @@index([googleAccountId,threadId])
+}
+model Candidate {
+ id String @id @default(uuid()) @db.Uuid
+ normalizedEmail String @unique
+ fullName String
+ phone String?
+ applications Application[]
+ createdAt DateTime @default(now())
+ @@index([phone])
+}
+model Application {
+ id String @id @default(uuid()) @db.Uuid
+ candidateId String @db.Uuid
+ candidate Candidate @relation(fields:[candidateId],references:[id])
+ jobId String @db.Uuid
+ job Job @relation(fields:[jobId],references:[id])
+ jobGroupId String @db.Uuid
+ jobGroup JobGroup @relation(fields:[jobGroupId],references:[id])
+ ownerId String @db.Uuid
+ owner User @relation(fields:[ownerId],references:[id])
+ status AppStatus @default(SCREENING)
+ skills Json?
+ level String?
+ intakes Intake[]
+ emails EmailMessage[]
+ documents Document[]
+ histories StatusHistory[]
+ proposals DecisionProposal[]
+ interviews Interview[]
+ talent TalentEntry?
+ createdAt DateTime @default(now())
+ updatedAt DateTime @updatedAt
+ @@unique([candidateId,jobId])
+ @@index([jobGroupId,status])
+ @@index([ownerId,status])
+}
+model Intake {
+ id String @id @default(uuid()) @db.Uuid
+ source Source
+ sourceKey String @unique
+ sourceOwnerId String @db.Uuid
+ sourceOwner User @relation(fields:[sourceOwnerId],references:[id])
+ sourceGroupId String @db.Uuid
+ externalRef String
+ selectedJobGroupId String? @db.Uuid
+ mappingSnapshot Json?
+ payload Json?
+ status IntakeStatus
+ errorCode String?
+ applicationId String? @db.Uuid
+ application Application? @relation(fields:[applicationId],references:[id])
+ createdAt DateTime @default(now())
+ updatedAt DateTime @updatedAt
+ @@index([sourceOwnerId,status])
+}
+model Document {
+ id String @id @default(uuid()) @db.Uuid
+ applicationId String @db.Uuid
+ application Application @relation(fields:[applicationId],references:[id])
+ storageKey String @unique
+ fileName String
+ mimeType String
+ size Int
+ sha256 String
+ version Int
+ source Source
+ createdAt DateTime @default(now())
+ @@unique([applicationId,sha256])
+ @@unique([applicationId,version])
+}
+model StatusHistory {
+ id String @id @default(uuid()) @db.Uuid
+ applicationId String @db.Uuid
+ application Application @relation(fields:[applicationId],references:[id])
+ actorId String? @db.Uuid
+ actor User? @relation(fields:[actorId],references:[id])
+ from AppStatus?
+ to AppStatus
+ reason String?
+ createdAt DateTime @default(now())
+}
+model DecisionProposal {
+ id String @id @default(uuid()) @db.Uuid
+ applicationId String @db.Uuid
+ application Application @relation(fields:[applicationId],references:[id])
+ proposerId String @db.Uuid
+ proposer User @relation("Proposer",fields:[proposerId],references:[id])
+ reviewerId String? @db.Uuid
+ reviewer User? @relation("Reviewer",fields:[reviewerId],references:[id])
+ proposedStatus AppStatus
+ status ProposalStatus @default(PENDING)
+ reason String
+ potential Boolean?
+ reviewedAt DateTime?
+ createdAt DateTime @default(now())
+}
+model Interview {
+ id String @id @default(uuid()) @db.Uuid
+ applicationId String @db.Uuid
+ application Application @relation(fields:[applicationId],references:[id])
+ organizerId String @db.Uuid
+ organizer User @relation(fields:[organizerId],references:[id])
+ googleAccountId String @db.Uuid
+ googleAccount GoogleAccount @relation(fields:[googleAccountId],references:[id])
+ calendarId String
+ eventId String?
+ startAt DateTime
+ endAt DateTime
+ timezone String
+ mode InterviewMode
+ location String?
+ meetLink String?
+ status InterviewStatus @default(PENDING)
+ attendees Attendee[]
+ @@unique([googleAccountId,calendarId,eventId])
+}
+model Attendee {
+ id String @id @default(uuid()) @db.Uuid
+ interviewId String @db.Uuid
+ interview Interview @relation(fields:[interviewId],references:[id])
+ email String
+ type AttendeeType
+ response Rsvp @default(NEEDS_ACTION)
+ tokens FeedbackToken[]
+ feedback Feedback?
+ @@unique([interviewId,email])
+}
+model FeedbackToken {
+ id String @id @default(uuid()) @db.Uuid
+ attendeeId String @db.Uuid
+ attendee Attendee @relation(fields:[attendeeId],references:[id])
+ tokenHash String @unique
+ expiresAt DateTime
+ usedAt DateTime?
+ revokedAt DateTime?
+}
+model Feedback {
+ id String @id @default(uuid()) @db.Uuid
+ attendeeId String @unique @db.Uuid
+ attendee Attendee @relation(fields:[attendeeId],references:[id])
+ technical Int
+ communication Int
+ problemSolving Int
+ strengths String?
+ weaknesses String?
+ recommendation Recommendation
+ submittedAt DateTime @default(now())
+}
+model TalentEntry {
+ id String @id @default(uuid()) @db.Uuid
+ applicationId String @unique @db.Uuid
+ application Application @relation(fields:[applicationId],references:[id])
+ consentEvidence String
+ expiresAt DateTime
+ revokedAt DateTime?
+ createdAt DateTime @default(now())
+ @@index([expiresAt])
+}
+model Template {
+ id String @id @default(uuid()) @db.Uuid
+ creatorId String @db.Uuid
+ creator User @relation(fields:[creatorId],references:[id])
+ groupId String? @db.Uuid
+ group Group? @relation(fields:[groupId],references:[id])
+ scope TemplateScope
+ name String
+ subject String
+ body String
+ updatedAt DateTime @updatedAt
+}
+model Operation {
+ id String @id @default(uuid()) @db.Uuid
+ key String @unique
+ type String
+ payload Json
+ status OperationStatus @default(PENDING)
+ attempts Int @default(0)
+ nextAttemptAt DateTime @default(now())
+ leaseUntil DateTime?
+ lastError String?
+ createdAt DateTime @default(now())
+ @@index([status,nextAttemptAt])
+}
