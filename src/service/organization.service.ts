@@ -1,6 +1,8 @@
 import { Prisma, User } from "@prisma/client";
 import { z } from "zod";
-import nodemailer from "nodemailer";
+import { smtpTransport } from "./integration-check.service";
+import { SystemConfigService } from "./system-config.service";
+import { inheritedConfig } from "../common/system-config-registry";
 import {
   parse,
   id,
@@ -18,7 +20,7 @@ import { demoDocumentEnabled } from "../common/demo-document";
 
 @Injectable()
 export class OrganizationService {
-  constructor(private readonly repository: OrganizationRepository) {}
+  constructor(private readonly repository: OrganizationRepository, private readonly config?: SystemConfigService) {}
 
   list(
     u: User,
@@ -221,8 +223,9 @@ export class OrganizationService {
       v.role !== "ADMIN" || !v.groupId,
       "Admin cannot belong to group",
     );
+    const smtp = await this.config?.snapshot() ?? inheritedConfig();
     requireThat(
-      process.env.SMTP_HOST && process.env.SMTP_FROM,
+      smtp.SMTP_ENABLED && smtp.SMTP_HOST && smtp.SMTP_FROM,
       "SMTP not configured",
     );
     const raw = token();
@@ -256,17 +259,8 @@ export class OrganizationService {
       { isolationLevel: "Serializable" },
     );
     try {
-      await nodemailer
-        .createTransport({
-          host: process.env.SMTP_HOST,
-          port: Number(process.env.SMTP_PORT || 587),
-          secure: process.env.SMTP_PORT === "465",
-          auth: process.env.SMTP_USER
-            ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
-            : undefined,
-        })
-        .sendMail({
-          from: process.env.SMTP_FROM,
+      await smtpTransport(smtp).sendMail({
+          from: String(smtp.SMTP_FROM),
           to: m.email,
           subject: "HireFlow invitation",
           text: `Activate your account: ${process.env.APP_ORIGIN}/activate#token=${raw}`,

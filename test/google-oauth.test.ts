@@ -39,7 +39,7 @@ test("Google OAuth binds PKCE to state and stores tokens from a mocked callback"
   const service = new GoogleServiceHttp(repository, new GoogleService(repository));
 
   let verifier = "";
-  const connect = service.connect(user, {
+  const connect = await service.connect(user, {
     cookie: (name: string, value: string) => {
       assert.equal(name, "hf_google_state");
       verifier = value;

@@ -1,3 +1,4 @@
+import { ConfigValues, inheritedConfig } from "./system-config-registry";
 import { join } from "node:path";
 import nodemailer from "nodemailer";
 
@@ -8,8 +9,8 @@ const composer = nodemailer.createTransport({
   disableUrlAccess: true,
 });
 
-export function hiringCompanyName() {
-  return process.env.COMPANY_NAME?.trim() || "HireFlow";
+export function hiringCompanyName(values: ConfigValues = inheritedConfig()) {
+  return String(values.COMPANY_NAME).trim() || "HireFlow";
 }
 
 function escapeHtml(value: string) {
@@ -52,12 +53,12 @@ export async function brandedCandidateMail(message: {
   inReplyTo?: string;
   references?: string;
   schedule?: InterviewSchedule;
-}) {
-  const company = hiringCompanyName();
+}, values: ConfigValues = inheritedConfig()) {
+  const company = hiringCompanyName(values);
   const logoId = "hireflow-logo@branding";
-  const address = process.env.COMPANY_ADDRESS?.trim();
-  const phone = process.env.COMPANY_PHONE?.trim();
-  const website = process.env.COMPANY_WEBSITE?.trim();
+  const address = String(values.COMPANY_ADDRESS).trim();
+  const phone = String(values.COMPANY_PHONE).trim();
+  const website = String(values.COMPANY_WEBSITE).trim();
   const signatureLines = [address, phone, message.from, website].filter((line): line is string => Boolean(line));
   const paragraphHtml = (paragraph: string) => paragraph
     .split(/(https?:\/\/[^\s<>"']+)/g)
