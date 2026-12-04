@@ -6,19 +6,25 @@ const { PrismaClient } = require("@prisma/client");
 const { Test } = require("@nestjs/testing");
 const request = require("supertest");
 const { v2: cloud } = require("cloudinary");
+const { SystemConfigService } = require("../dist/service/system-config.service");
+const { inheritedConfig } = require("../dist/common/system-config-registry");
 const { AppModule, configureApp } = require("../dist/main");
 
 test("manual intake records channel, owner, notes and optional CV, and enforces access and deduplication", async (t) => {
   assert.equal(new URL(process.env.DATABASE_URL).pathname, "/hireflow_test");
   const db = new PrismaClient();
-  const app = (await Test.createTestingModule({ imports: [AppModule] }).compile()).createNestApplication({ logger: false });
+  const config = {
+    ...inheritedConfig(),
+    CLOUDINARY_ENABLED: true,
+    CLOUDINARY_CLOUD_NAME: "test-manual-cv",
+    CLOUDINARY_API_KEY: "fixture-key",
+    CLOUDINARY_API_SECRET: "fixture-secret",
+  };
+  const module = await Test.createTestingModule({ imports: [AppModule] })
+    .overrideProvider(SystemConfigService).useValue({ snapshot: async () => config }).compile();
+  const app = module.createNestApplication({ logger: false });
   const emails = [`manual-${randomUUID()}@example.test`, `manual-${randomUUID()}@example.test`];
-  const originalEnv = Object.fromEntries(["CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET"].map(key => [key, process.env[key]]));
   t.after(async () => {
-    for (const [key, value] of Object.entries(originalEnv)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
     const candidates = await db.candidate.findMany({ where: { normalizedEmail: { in: emails } }, include: { applications: true } });
     const applicationId = { in: candidates.flatMap(person => person.applications.map(row => row.id)) };
     await db.$transaction([
@@ -70,9 +76,9 @@ test("manual intake records channel, owner, notes and optional CV, and enforces 
     return call;
   };
   await multipart().attach("cv", Buffer.from("invalid"), "cv.pdf").expect(400);
-  for (const key of Object.keys(originalEnv)) process.env[key] = "test-manual-cv";
   t.mock.method(cloud.uploader, "upload_stream", (options, done) => {
     assert.equal(options.type, "authenticated");
+    assert.equal(options.cloud_name, config.CLOUDINARY_CLOUD_NAME);
     return new Writable({ write(_chunk, _encoding, callback) { callback(); }, final(callback) { done(); callback(); } });
   });
   const file = Buffer.from("%PDF-1.7\n%%EOF");

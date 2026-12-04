@@ -66,7 +66,7 @@ function validateGroup(category: ConfigCategory, values: ConfigValues) {
       throw new BadRequestException("SMTP cần cả tài khoản và mật khẩu, hoặc để trống cả hai.");
     }
   }
-  if (category === "system" && (values.SYNC_ENABLED || values.CALENDAR_SYNC_ENABLED) && !integrationReady("google", values)) {
+  if (category === "system" && values.GOOGLE_ENABLED && (values.SYNC_ENABLED || values.CALENDAR_SYNC_ENABLED) && !integrationReady("google", values)) {
     throw new BadRequestException("Cấu hình Google OAuth trước khi bật đồng bộ.");
   }
 }

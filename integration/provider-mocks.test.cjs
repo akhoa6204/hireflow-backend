@@ -12,6 +12,7 @@ const { JobsService } = require("../dist/service/jobs.service");
 const { SourcesService, SourcesServiceHttp, MailService } = require("../dist/service/communication.service");
 const { ApplicationsService, IntakeService } = require("../dist/service/applications.service");
 const { InterviewService } = require("../dist/service/interviews.service");
+const { inheritedConfig } = require("../dist/common/system-config-registry");
 const { demoDocument } = require("../dist/common/demo-document");
 
 assert.equal(process.env.NODE_ENV, "test");
@@ -34,7 +35,10 @@ test("mock Gmail, Forms and Drive ingest safely, preserve cross-group ownership 
   const second = job.groups.find(group => group.groupId === other.groupId);
   const bytes = demoDocument(1, 1);
   const connector = new CommunicationRepository(db);
-  const sources = new SourcesService(connector, fakeProvider, new IntakeService(new ApplicationsRepository(db)));
+  const sources = new SourcesService(connector, fakeProvider, new IntakeService(new ApplicationsRepository(db)), {
+    snapshot: async () => ({ ...inheritedConfig(), CLOUDINARY_ENABLED: true, CLOUDINARY_CLOUD_NAME: "test-cloud",
+      CLOUDINARY_API_KEY: "fixture-key", CLOUDINARY_API_SECRET: "fixture-secret" }),
+  });
   const service = new SourcesServiceHttp(connector, fakeProvider, sources);
   const mail = new MailService(connector, fakeProvider);
   let inbox = `test-inbox-${key}-a`;

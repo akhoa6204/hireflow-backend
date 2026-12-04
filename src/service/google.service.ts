@@ -100,10 +100,11 @@ export class GoogleServiceHttp {
       where: { userId: u.id },
       select: { id: true, email: true, status: true, scopes: true },
     });
+    const config = await this.g.settings();
     return {
       ...account,
       status: account?.status ?? "DISCONNECTED",
-      mailSyncEnabled: Boolean((await this.g.settings()).SYNC_ENABLED),
+      mailSyncEnabled: Boolean(config.GOOGLE_ENABLED && config.SYNC_ENABLED),
       hasGroup: Boolean(u.groupId),
     };
   }
