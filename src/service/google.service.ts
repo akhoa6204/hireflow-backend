@@ -5,6 +5,8 @@ import { User, GoogleAccount } from "@prisma/client";
 import jwt from "jsonwebtoken";
 import { requireThat, encrypt, decrypt, secret, token } from "../common/core";
 
+import { ConfigValues, inheritedConfig } from "../common/system-config-registry";
+import { SystemConfigService } from "./system-config.service";
 import { GoogleRepository } from "../repo/google.repository";
 import { demoDocumentEnabled } from "../common/demo-document";
 
@@ -19,26 +21,23 @@ const scopes = [
   "https://www.googleapis.com/auth/calendar.events",
 ];
 
+function oauthIdentity(values: ConfigValues) {
+  return createHash("sha256").update(JSON.stringify([values.GOOGLE_CLIENT_ID, values.GOOGLE_REDIRECT_URI])).digest("hex");
+}
+
 @Injectable()
 export class GoogleService {
-  constructor(private readonly repository: GoogleRepository) {}
-  client() {
-    requireThat(
-      !demoDocumentEnabled(),
-      "Live Google OAuth is disabled in fixture databases",
-      "conflict",
-    );
-    requireThat(
-      process.env.GOOGLE_CLIENT_ID &&
-        process.env.GOOGLE_CLIENT_SECRET &&
-        process.env.GOOGLE_REDIRECT_URI,
-      "Google OAuth not configured",
-    );
-    return new google.auth.OAuth2(
-      process.env.GOOGLE_CLIENT_ID,
-      process.env.GOOGLE_CLIENT_SECRET,
-      process.env.GOOGLE_REDIRECT_URI,
-    );
+  constructor(private readonly repository: GoogleRepository, private readonly config?: SystemConfigService) {}
+
+  async settings() {
+    return await this.config?.snapshot() ?? inheritedConfig();
+  }
+
+  client(values: ConfigValues = inheritedConfig()) {
+    requireThat(!demoDocumentEnabled(), "Live Google OAuth is disabled in fixture databases", "conflict");
+    requireThat(values.GOOGLE_ENABLED && values.GOOGLE_CLIENT_ID && values.GOOGLE_CLIENT_SECRET && values.GOOGLE_REDIRECT_URI,
+      "Google OAuth not configured");
+    return new google.auth.OAuth2(String(values.GOOGLE_CLIENT_ID), String(values.GOOGLE_CLIENT_SECRET), String(values.GOOGLE_REDIRECT_URI));
   }
   async auth(a: GoogleAccount) {
     const active = await this.repository.user.findUnique({
@@ -51,7 +50,7 @@ export class GoogleService {
       "Google connection unavailable",
       "conflict",
     );
-    const c = this.client();
+    const c = this.client(await this.settings());
     c.setCredentials({
       access_token: a.accessTokenEnc ? decrypt(a.accessTokenEnc) : undefined,
       refresh_token: decrypt(a.refreshTokenEnc),
@@ -101,15 +100,16 @@ export class GoogleServiceHttp {
       where: { userId: u.id },
       select: { id: true, email: true, status: true, scopes: true },
     });
+    const config = await this.g.settings();
     return {
       ...account,
       status: account?.status ?? "DISCONNECTED",
-      mailSyncEnabled: process.env.SYNC_ENABLED === "true",
+      mailSyncEnabled: Boolean(config.GOOGLE_ENABLED && config.SYNC_ENABLED),
       hasGroup: Boolean(u.groupId),
     };
   }
 
-  connect(
+  async connect(
     u: User,
 
     res: any,
@@ -118,7 +118,8 @@ export class GoogleServiceHttp {
       /^[a-f0-9]{64}$/i.test(process.env.TOKEN_ENCRYPTION_KEY ?? ""),
       "Token encryption key not configured",
     );
-    const client = this.g.client();
+    const settings = await this.g.settings();
+    const client = this.g.client(settings);
     const verifier = token();
     const challenge = createHash("sha256").update(verifier).digest("base64url");
     res.cookie("hf_google_state", verifier, {
@@ -137,7 +138,7 @@ export class GoogleServiceHttp {
           Parameters<typeof client.generateAuthUrl>[0]
         >["code_challenge_method"],
         scope: scopes,
-        state: jwt.sign({ uid: u.id, challenge, purpose: "google" }, secret(), {
+        state: jwt.sign({ uid: u.id, challenge, oauth: oauthIdentity(settings), purpose: "google" }, secret(), {
           expiresIn: "10m",
           audience: "google-connect",
         }),
@@ -178,8 +179,12 @@ export class GoogleServiceHttp {
       "Inactive user",
       "forbidden",
     );
-    const c = this.g.client();
-    const { tokens } = await c.getToken({ code, codeVerifier: verifier });
+    const settings = await this.g.settings();
+    requireThat(!v.oauth || v.oauth === oauthIdentity(settings), "Google OAuth đã thay đổi. Hãy kết nối lại.", "conflict");
+    const c = this.g.client(settings);
+    const { tokens } = await c.getToken({ code, codeVerifier: verifier }).catch(() => {
+      requireThat(false, "Google không chấp nhận yêu cầu kết nối.");
+    });
     requireThat(
       tokens.id_token && tokens.refresh_token,
       "Google consent incomplete",
@@ -187,8 +192,8 @@ export class GoogleServiceHttp {
     const info = (
       await c.verifyIdToken({
         idToken: tokens.id_token,
-        audience: process.env.GOOGLE_CLIENT_ID,
-      })
+        audience: String(settings.GOOGLE_CLIENT_ID),
+      }).catch(() => { requireThat(false, "Không thể xác minh danh tính Google."); })
     ).getPayload();
     requireThat(
       info?.email && info.email_verified,
@@ -228,7 +233,7 @@ export class GoogleServiceHttp {
     let revoked = false;
     try {
       if (a.refreshTokenEnc)
-        await this.g.client().revokeToken(decrypt(a.refreshTokenEnc));
+        await this.g.client(await this.g.settings()).revokeToken(decrypt(a.refreshTokenEnc));
       revoked = true;
     } catch {}
     if (revoked)

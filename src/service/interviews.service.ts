@@ -16,6 +16,8 @@ import {
   hash,
   page,
 } from "../common/core";
+import { SystemConfigService } from "./system-config.service";
+import { inheritedConfig } from "../common/system-config-registry";
 import { GoogleService } from "../module/google";
 
 import { InterviewsRepository } from "../repo/interviews.repository";
@@ -26,11 +28,13 @@ export class CalendarSync {
   constructor(
     private readonly repository: InterviewsRepository,
     private g: GoogleService,
+    private readonly config?: SystemConfigService,
   ) {}
   @Cron("*/2 * * * *")
   async sync() {
-    const enabled = process.env.CALENDAR_SYNC_ENABLED ?? process.env.SYNC_ENABLED;
-    if (this.busy || enabled !== "true") return;
+    if (this.busy) return;
+    const values = await this.config?.snapshot() ?? inheritedConfig();
+    if (this.busy || !values.GOOGLE_ENABLED || !values.CALENDAR_SYNC_ENABLED) return;
     this.busy = true;
     try {
       const interviews = await this.repository.interview.findMany({

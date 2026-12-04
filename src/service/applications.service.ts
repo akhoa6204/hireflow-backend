@@ -7,6 +7,7 @@ import { parse, id, text, page, requireThat, appAccess, assigned } from "../comm
 import { ApplicationsRepository } from "../repo/applications.repository";
 import { addVietnamCalendarMonths } from "../common/retention";
 
+import { SystemConfigService } from "./system-config.service";
 import { removeCv, storeCv } from "../common/cv-storage";
 
 const terminal: AppStatus[] = ["HIRED", "REJECTED", "WITHDRAWN"];
@@ -169,7 +170,7 @@ export class IntakeService {
 
 @Injectable()
 export class ApplicationsService {
-  constructor(private readonly repository: ApplicationsRepository) {}
+  constructor(private readonly repository: ApplicationsRepository, private readonly config?: SystemConfigService) {}
 
   async create(
     u: User,
@@ -187,7 +188,8 @@ export class ApplicationsService {
     const allocation = await assigned(this.repository, u, input.jobGroupId);
     requireThat(allocation.job.status === "OPEN", "Vị trí tuyển dụng đã đóng.", "conflict");
     const intakeId = randomUUID();
-    const document = cv && await storeCv(intakeId, cv.originalname, cv.buffer);
+    const config = cv ? await this.config?.snapshot() : undefined;
+    const document = cv && await storeCv(intakeId, cv.originalname, cv.buffer, config);
     try {
       return await this.repository.transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM "Job" WHERE id=${allocation.jobId}::uuid FOR UPDATE`;
@@ -247,7 +249,7 @@ export class ApplicationsService {
       });
     } catch (error) {
       if (document) {
-        await removeCv(document.storageKey).catch(() => {
+        await removeCv(document.storageKey, config).catch(() => {
           Logger.warn(`Không thể dọn tệp CV ${document.storageKey}`, ApplicationsService.name);
         });
       }

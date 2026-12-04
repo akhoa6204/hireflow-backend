@@ -31,7 +31,9 @@ import {
   localSampleDocumentsEnabled,
 } from "../common/demo-document";
 import { cvContentType, PDF_MIME } from "../common/cv-content";
-import { cloudConfig, cvLimit, storeCv } from "../common/cv-storage";
+import { ConfigValues, inheritedConfig } from "../common/system-config-registry";
+import { SystemConfigService } from "./system-config.service";
+import { cloudOptions, cvLimit, storeCv, removeCv } from "../common/cv-storage";
 import type { Response } from "express";
 
 function sendPrivateCv(
@@ -142,9 +144,10 @@ export class SourcesService {
     private readonly repository: CommunicationRepository,
     private g: GoogleService,
     private intake: IntakeService,
+    private readonly config?: SystemConfigService,
   ) {}
-  async store(r: Intake, name: string, _mime: string, buf: Buffer) {
-    return storeCv(r.id, name, buf);
+  async store(r: Intake, name: string, _mime: string, buf: Buffer, config?: ConfigValues) {
+    return storeCv(r.id, name, buf, config);
   }
   async process(r: Intake, jg: string, attachmentIndex?: number) {
     const a = await this.repository.googleAccount.findUnique({
@@ -198,7 +201,8 @@ export class SourcesService {
       );
       ({ name, mime, buf } = await this.readFormCv(auth, p.cv.fileId));
     }
-    const doc = await this.store(r, name, mime, buf);
+    const config = await this.config?.snapshot();
+    const doc = await this.store(r, name, mime, buf, config);
     const result = await this.intake.importReceipt(r.id, jg, person, doc);
     if (
       "applicationId" in result &&
@@ -217,10 +221,7 @@ export class SourcesService {
         where: { storageKey: doc.storageKey },
       }))
     )
-      await cloud.uploader.destroy(doc.storageKey, {
-        resource_type: "raw",
-        type: "authenticated",
-      });
+      await removeCv(doc.storageKey, config);
     return result;
   }
   async readFormCv(
@@ -501,7 +502,9 @@ export class SourcesService {
   }
   @Cron("*/2 * * * *")
   async sync() {
-    if (this.busy || process.env.SYNC_ENABLED !== "true") return;
+    if (this.busy) return;
+    const config = await this.config?.snapshot() ?? inheritedConfig();
+    if (this.busy || !config.GOOGLE_ENABLED || !config.SYNC_ENABLED) return;
     this.busy = true;
     try {
       const accounts = await this.repository.googleAccount.findMany({
@@ -546,6 +549,7 @@ export class SourcesServiceHttp {
     private readonly repository: CommunicationRepository,
     private g: GoogleService,
     private s: SourcesService,
+    private readonly config?: SystemConfigService,
   ) {}
 
   async inspect(
@@ -1334,8 +1338,9 @@ export class SourcesServiceHttp {
       );
       bytes = demoDocument(Number(fixture[1]), Number(fixture[2]));
     } else {
-      cloudConfig();
+      const options = cloudOptions(await this.config?.snapshot());
       const url = cloud.utils.private_download_url(d.storageKey, "", {
+        ...options,
         resource_type: "raw",
         type: "authenticated",
         expires_at: Math.floor(Date.now() / 1000) + 60,
@@ -1480,6 +1485,7 @@ export class MailService {
   constructor(
     private readonly repository: CommunicationRepository,
     private g: GoogleService,
+    private readonly config?: SystemConfigService,
   ) {}
 
   async operationStatus(actor: User, operationId: string) {
@@ -1524,11 +1530,12 @@ export class MailService {
           where: { id: v.interviewId, applicationId: a.id },
         })
       : null;
+    const companyName = hiringCompanyName(await this.config?.snapshot());
     const vars: Record<string, string | undefined> = {
       candidateName: a.candidate.fullName,
       jobTitle: a.job.title,
       recruiterName: u.fullName,
-      companyName: hiringCompanyName(),
+      companyName,
       interviewTime: i
         ? new Intl.DateTimeFormat("vi-VN", {
             dateStyle: "full",
@@ -1554,7 +1561,7 @@ export class MailService {
     return {
       subject: render(t.subject),
       body: render(t.body),
-      companyName: hiringCompanyName(),
+      companyName,
       schedule,
     };
   }
@@ -1626,7 +1633,7 @@ export class MailService {
           : undefined,
         inReplyTo: parent?.rfcMessageId ?? undefined,
         references: parent?.referencesHeader ?? undefined,
-      });
+      }, await this.config?.snapshot());
       const sent = await gmail.users.messages.send({
         userId: "me",
         requestBody: { raw, threadId: parent?.threadId },

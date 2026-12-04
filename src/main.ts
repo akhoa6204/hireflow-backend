@@ -12,6 +12,7 @@ import { AuthModule } from "./module/auth";
 import { OrganizationModule } from "./module/organization";
 import { JobsModule } from "./module/jobs";
 import { ApplicationsModule } from "./module/applications";
+import { SystemConfigModule } from "./module/system-config";
 import { GoogleModule } from "./module/google";
 import { CommunicationModule } from "./module/communication";
 import { InterviewsModule } from "./module/interviews";
@@ -28,6 +29,7 @@ class HealthController {
 @Module({
   imports: [
     CommonModule,
+    SystemConfigModule,
     ScheduleModule.forRoot(),
     AuthModule,
     OrganizationModule,
