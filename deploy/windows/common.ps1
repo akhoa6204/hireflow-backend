@@ -7,7 +7,8 @@ $script:Backend = 'hireflow-prod-backend-1'
 $script:Database = 'hireflow-prod-postgres-1'
 
 function Docker {
-    $cli = (Get-Command docker -CommandType Application -ErrorAction Stop).Source
+    $cli = (Get-Command docker.exe -CommandType Application -ErrorAction Stop |
+        Select-Object -First 1 -ExpandProperty Source)
     $result = & $cli @args
     if ($LASTEXITCODE -ne 0) { throw "Docker returned exit code $LASTEXITCODE." }
     $result

@@ -9,7 +9,8 @@ $state = Join-Path $target 'state'
 $taskName = 'HireFlow Backend Deployment'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $account = $identity.Name
-$docker = (Get-Command docker -CommandType Application -ErrorAction Stop).Source
+$docker = (Get-Command docker.exe -CommandType Application -ErrorAction Stop |
+        Select-Object -First 1 -ExpandProperty Source)
 if ((& $docker info --format '{{.OSType}}/{{.Architecture}}') -notin 'linux/x86_64','linux/amd64') { throw 'Start Docker Desktop in Linux AMD64 container mode.' }
 & $docker compose version
 if ($LASTEXITCODE -ne 0) { throw 'Docker Compose is required.' }
