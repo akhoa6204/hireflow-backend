@@ -120,8 +120,28 @@ export class OrganizationService {
     );
   }
 
-  updateGroup(groupId: string, body: unknown) {
+  availableMembers(actor: User, groupId: string) {
     parse(id, groupId);
+    requireThat(
+      actor.role === "HR_LEAD" && actor.groupId === groupId,
+      "Group forbidden",
+      "forbidden",
+    );
+    return this.repository.user.findMany({
+      where: { groupId: null, role: "RECRUITER", status: { not: "DEACTIVATED" } },
+      select: { id: true, fullName: true, email: true, role: true, status: true },
+      orderBy: { fullName: "asc" },
+    });
+  }
+
+  updateGroup(actor: User, groupId: string, body: unknown) {
+    parse(id, groupId);
+    const isAdmin = actor.role === "ADMIN";
+    requireThat(
+      isAdmin || (actor.role === "HR_LEAD" && actor.groupId === groupId),
+      "Group forbidden",
+      "forbidden",
+    );
     const { memberIds, removeMemberIds, ...fields } = parse(
       groupFields.partial().extend({
         memberIds: z.array(id).optional(),
@@ -129,18 +149,22 @@ export class OrganizationService {
       }),
       body,
     );
+    requireThat(
+      isAdmin || (fields.name === undefined && fields.description === undefined),
+      "Only administrators can edit group information",
+      "forbidden",
+    );
     return this.repository.transaction(
       async (tx) => {
         await tx.$queryRaw`SELECT id FROM "Group" WHERE id=${groupId}::uuid FOR UPDATE`;
-        const group = await tx.group.update({
-          where: { id: groupId },
-          data: fields,
-        });
+        const group = isAdmin
+          ? await tx.group.update({ where: { id: groupId }, data: fields })
+          : await tx.group.findUniqueOrThrow({ where: { id: groupId } });
         for (const userId of new Set(removeMemberIds)) {
-          await this.detachMember(tx, groupId, userId, true);
+          await this.detachMember(tx, groupId, userId, isAdmin);
         }
         for (const userId of new Set(memberIds)) {
-          await this.assignMember(tx, group.id, userId, true);
+          await this.assignMember(tx, group.id, userId, isAdmin);
         }
         return group;
       },
@@ -366,7 +390,7 @@ export class OrganizationService {
       "conflict",
     );
     requireThat(
-      canAssignLead || member.role === "RECRUITER",
+      canAssignLead || (member.role === "RECRUITER" && member.status !== "DEACTIVATED"),
       "Only recruiters",
       "forbidden",
     );
@@ -394,6 +418,7 @@ export class OrganizationService {
 
     b: any,
   ) {
+    requireThat(u.role === "ADMIN", "Forbidden invitation", "forbidden");
     requireThat(
       !demoDocumentEnabled(),
       "Live SMTP invitations are disabled in fixture databases",
@@ -407,12 +432,6 @@ export class OrganizationService {
         groupId: id.optional(),
       }),
       b,
-    );
-    requireThat(
-      u.role === "ADMIN" ||
-        (v.role === "RECRUITER" && u.groupId && v.groupId === u.groupId),
-      "Forbidden invitation",
-      "forbidden",
     );
     const smtp = (await this.config?.snapshot()) ?? inheritedConfig();
     requireThat(

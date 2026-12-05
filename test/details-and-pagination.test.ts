@@ -30,6 +30,70 @@ test("foreign group detail is rejected before looking it up", async () => {
   await assert.rejects(new OrganizationService(repo).groupDetail(actor, resourceId), { message: "Group not found" });
 });
 
+test("only admins can invite accounts", async () => {
+  const service = new OrganizationService({} as OrganizationRepository);
+  for (const role of ["HR_LEAD", "RECRUITER"] as const) {
+    await assert.rejects(
+      service.invite({ ...actor, role }, {
+        email: "new@example.test",
+        fullName: "New Recruiter",
+        role: "RECRUITER",
+        groupId,
+      }),
+      { message: "Forbidden invitation" },
+    );
+  }
+});
+
+test("only a lead of the group can save its membership without editing metadata", () => {
+  const service = new OrganizationService({} as OrganizationRepository);
+  assert.throws(
+    () => service.updateGroup(actor, resourceId, { removeMemberIds: [actor.id] }),
+    { message: "Group forbidden" },
+  );
+  assert.throws(
+    () => service.updateGroup({ ...actor, role: "RECRUITER" }, groupId, {}),
+    { message: "Group forbidden" },
+  );
+  assert.throws(
+    () => service.updateGroup(actor, groupId, { description: "" }),
+    { message: "Only administrators can edit group information" },
+  );
+});
+
+test("lead can save removals and additions in the same group transaction", async () => {
+  const removedId = "3baf77be-f960-4771-bbc0-82bb21f99616";
+  const addedId = "f25cbded-bc84-44ac-bc42-8156730b8285";
+  const updated: unknown[] = [];
+  const noWork = { count: async () => 0 };
+  const group = { id: groupId };
+  const tx = {
+    $queryRaw: async () => [],
+    group: { findUniqueOrThrow: async () => group },
+    user: {
+      findFirst: async () => ({ role: "RECRUITER" }),
+      findUnique: async () => ({ groupId: null, role: "RECRUITER", status: "ACTIVE" }),
+      update: async (args: unknown) => updated.push(args),
+    },
+    formMapping: noWork,
+    application: noWork,
+    job: noWork,
+    interview: noWork,
+  };
+  const repo = {
+    transaction: async (operation: (client: typeof tx) => unknown) => operation(tx),
+  } as unknown as OrganizationRepository;
+
+  assert.equal(await new OrganizationService(repo).updateGroup(actor, groupId, {
+    memberIds: [addedId],
+    removeMemberIds: [removedId],
+  }), group);
+  assert.deepEqual(updated.map((record) => {
+    const { where, data } = record as { where: { id: string }; data: { groupId: string | null } };
+    return [where.id, data.groupId];
+  }), [[removedId, null], [addedId, groupId]]);
+});
+
 test("reactivation cannot restore a second active lead in the group", async () => {
   const admin = { ...actor, role: "ADMIN" } as User;
   const tx = {
