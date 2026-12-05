@@ -76,10 +76,14 @@ test("manual intake records channel, owner, notes and optional CV, and enforces 
     return call;
   };
   await multipart().attach("cv", Buffer.from("invalid"), "cv.pdf").expect(400);
+  t.mock.method(globalThis, "fetch", async (url) => {
+    assert.equal(url, "https://api.cloudinary.com/v1_1/test-manual-cv/config?settings=true");
+    return Response.json({ settings: { folder_mode: "dynamic" } });
+  });
   t.mock.method(cloud.uploader, "upload_stream", (options, done) => {
     assert.equal(options.type, "authenticated");
     assert.equal(options.cloud_name, config.CLOUDINARY_CLOUD_NAME);
-    return new Writable({ write(_chunk, _encoding, callback) { callback(); }, final(callback) { done(); callback(); } });
+    return new Writable({ write(_chunk, _encoding, callback) { callback(); }, final(callback) { done(undefined, { public_id: options.public_id }); callback(); } });
   });
   const file = Buffer.from("%PDF-1.7\n%%EOF");
   const created = await multipart().attach("cv", file, "cv.pdf").expect(201);
