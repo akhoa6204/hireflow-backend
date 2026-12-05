@@ -67,3 +67,14 @@ Mặc định lệnh chạy dry-run. Lệnh chỉ in tên key. Import bỏ qua k
 - Nếu đã dùng qua ENV, `GOOGLE_ENABLED`, `CLOUDINARY_ENABLED`, `SMTP_ENABLED`
 
 Compose hiện tại truyền các biến cũ vào container để hỗ trợ fallback và import. Không xóa fallback trước đợt xác minh. Sau khi áp dụng migration, bộ rollback tự động từ chối image không chứa checksum migration mới. Ưu tiên sửa tiến với image có đủ lịch sử migration. Chỉ khôi phục database từ backup sau khi người vận hành xác nhận.
+
+### Thư mục lưu trữ Cloudinary
+
+Trong **Cấu hình hệ thống → Cloudinary**, chỉnh **Thư mục gốc lưu tài liệu** (`CLOUDINARY_ROOT_FOLDER`). Mặc định là `hrflow`. Cấu hình trong PostgreSQL áp dụng cho lần tải lên tiếp theo và ghi đè giá trị ENV. Không cần khởi động lại backend. Tên thư mục có thể gồm nhiều cấp phân cách bằng `/`. Mỗi cấp dùng chữ cái ASCII, chữ số, dấu gạch dưới hoặc dấu gạch ngang. Dùng tên kỹ thuật, tránh đưa thông tin ứng viên vào tên thư mục.
+
+- Container production dùng `hrflow/production`. Backend chạy ngoài chế độ production dùng `hrflow/development`.
+- CV nhập từ Gmail, Forms hoặc nhập thủ công được tải lên `resumes/YYYY/MM`. PDF/DOCX được chọn làm CV từ Gmail vẫn thuộc nhóm CV. Các tệp đính kèm Gmail khác hiện đọc trực tiếp từ Gmail, chưa được nhân bản sang Cloudinary.
+- Quy tắc đường dẫn dành cho `attachments/YYYY/MM`, `avatars`, `certificates` và `offer-letters` đã được xác định. Các thư mục này xuất hiện khi phát sinh upload tương ứng. Hiện tại chưa có luồng lưu lâu dài cho các nhóm này.
+- Năm và tháng tính theo thời điểm tải lên tại Việt Nam. Dynamic dùng `asset_folder` và tách đường dẫn thư mục khỏi Public ID. Fixed dùng `folder` và Cloudinary trả về Public ID đầy đủ. Màn hình quản trị hiển thị mode do Cloudinary báo qua Admin API.
+- Public ID mới dùng UUID và phần mở rộng chuẩn của tệp raw. Backend lưu chính Public ID từ phản hồi Cloudinary để phục vụ xem, tải và dọn tệp thử hoặc tệp chưa nhập thành công. Thay đổi thư mục gốc không cập nhật các bản ghi cũ. Giữ nguyên Cloudinary product environment chứa các tài liệu cũ.
+- CV vẫn dùng `resource_type: raw` và `type: authenticated`. Đường dẫn Cloudinary ký ngắn hạn chỉ được gọi bên trong backend sau khi kiểm tra quyền của nhóm. Giữ cấu hình **Allow delivery of PDF and ZIP files** đang dùng.

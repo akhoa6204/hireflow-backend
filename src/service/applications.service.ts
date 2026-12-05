@@ -225,7 +225,7 @@ export class ApplicationsService {
     const intakeId = randomUUID();
     const config = cv ? await this.config?.snapshot() : undefined;
     const document =
-      cv && (await storeCv(intakeId, cv.originalname, cv.buffer, config));
+      cv && (await storeCv(cv.originalname, cv.buffer, config));
     try {
       return await this.repository.transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM "Job" WHERE id=${allocation.jobId}::uuid FOR UPDATE`;

@@ -1,5 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import nodemailer from "nodemailer";
+import { cloudinaryFolderMode, cloudinaryStorageEnvironment } from "../common/cv-storage";
 import { ConfigValues } from "../common/system-config-registry";
 import { integrationReady, SystemConfigService } from "./system-config.service";
 
@@ -24,6 +25,10 @@ export class IntegrationCheckService {
 
   async status() {
     const values = await this.config.snapshot();
+    const cloudinaryConfigured = integrationReady("cloudinary", values);
+    const folderMode = values.CLOUDINARY_ENABLED && cloudinaryConfigured
+      ? await cloudinaryFolderMode(values).catch(() => null)
+      : null;
     return {
       google: {
         enabled: values.GOOGLE_ENABLED,
@@ -33,7 +38,9 @@ export class IntegrationCheckService {
       },
       cloudinary: {
         enabled: values.CLOUDINARY_ENABLED,
-        configured: integrationReady("cloudinary", values),
+        configured: cloudinaryConfigured,
+        folderMode,
+        storageEnvironment: cloudinaryStorageEnvironment(),
       },
       smtp: {
         enabled: values.SMTP_ENABLED,
@@ -55,19 +62,14 @@ export class IntegrationCheckService {
           transport.close();
         }
       } else if (category === "cloudinary") {
-        const credentials = Buffer.from(
-          `${values.CLOUDINARY_API_KEY}:${values.CLOUDINARY_API_SECRET}`,
-        ).toString("base64");
-        const response = await fetch(
-          `https://api.cloudinary.com/v1_1/${encodeURIComponent(String(values.CLOUDINARY_CLOUD_NAME))}/ping`,
-          {
-            headers: { Authorization: `Basic ${credentials}` },
-            redirect: "error",
-            signal: AbortSignal.timeout(8000),
-          },
-        );
-        if (!response.ok)
-          return { ok: false, message: "Cloudinary không chấp nhận cấu hình." };
+        const folderMode = await cloudinaryFolderMode({
+          ...values,
+          CLOUDINARY_ENABLED: true,
+        });
+        return {
+          ok: true,
+          message: `Cloudinary đã kết nối. Chế độ thư mục ${folderMode === "dynamic" ? "Dynamic" : "Fixed"}.`,
+        };
       } else {
         // A deliberately invalid authorization code cannot create or modify an HR connection.
         const response = await fetch("https://oauth2.googleapis.com/token", {
