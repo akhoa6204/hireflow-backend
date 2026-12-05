@@ -16,6 +16,7 @@ import {
   hash,
   page,
 } from "../common/core";
+import { escapeHtml, hiringCompanyName } from "../common/candidate-mail";
 import { SystemConfigService } from "./system-config.service";
 import { inheritedConfig } from "../common/system-config-registry";
 import { GoogleService } from "../module/google";
@@ -106,6 +107,7 @@ export class InterviewService {
   constructor(
     private readonly repository: InterviewsRepository,
     private g: GoogleService,
+    private readonly config?: SystemConfigService,
   ) {}
 
   async schedule(
@@ -124,6 +126,10 @@ export class InterviewService {
         timezone: text.max(100),
         mode: z.enum(["ONLINE", "OFFLINE"]),
         location: text.optional(),
+        candidateNote: z.string().trim().max(2000).optional(),
+        templateId: id.optional(),
+        invitationSubject: text.max(300).refine(value => !/[\r\n]/.test(value)).optional(),
+        invitationBody: text.optional(),
         interviewerEmails: z.array(email).min(1).max(20),
       }),
       b,
@@ -140,6 +146,36 @@ export class InterviewService {
     requireThat(!attendees.includes(a.candidate.normalizedEmail), "Interviewer must be distinct from candidate");
     const organizerEmail = ga.email.toLowerCase();
     const guestInterviewers = attendees.filter(address => address !== organizerEmail);
+    const template = v.templateId ? await this.repository.template.findFirst({
+      where: {
+        id: v.templateId,
+        OR: [
+          { scope: "PERSONAL", creatorId: u.id },
+          ...(u.groupId ? [{ scope: "GROUP" as const, groupId: u.groupId }] : []),
+        ],
+      },
+    }) : null;
+    requireThat(!v.templateId || template, "Template not found", "missing");
+    const templateVars: Record<string, string> = {
+      candidateName: a.candidate.fullName,
+      jobTitle: a.job.title,
+      companyName: hiringCompanyName(await this.config?.snapshot()),
+      recruiterName: u.fullName,
+      interviewTime: new Intl.DateTimeFormat("vi-VN", {
+        dateStyle: "full", timeStyle: "short", timeZone: v.timezone,
+      }).format(new Date(v.startAt)),
+      interviewLocation: v.mode === "ONLINE" ? "Đường dẫn Google Meet trong lời mời lịch" : v.location!,
+    };
+    const render = (value: string) => value.replace(/\{\{(\w+)\}\}/g, (_, key: string) => {
+      requireThat(templateVars[key] !== undefined, "Missing template variable: " + key);
+      return templateVars[key];
+    });
+    const rawSubject = v.invitationSubject ?? template?.subject ?? `Phỏng vấn – ${a.job.title}`;
+    const rawBody = v.invitationBody ?? template?.body ?? "";
+    requireThat(!/\{\{meetingLink\}\}/.test(rawSubject + rawBody),
+      "Không dùng {{meetingLink}} trong lời mời lịch; đường dẫn Google Meet nằm trong thông tin sự kiện.");
+    const invitationSubject = render(rawSubject);
+    const invitationBody = render(rawBody);
     const i = await this.repository.interview.create({
       data: {
         applicationId: aid,
@@ -171,7 +207,13 @@ export class InterviewService {
         sendUpdates: "all",
         requestBody: {
           id: i.id.replace(/-/g, ""),
-          summary: `Interview – ${a.job.title}`,
+          summary: invitationSubject,
+          description: [
+            invitationBody && escapeHtml(invitationBody).replace(/\r?\n/g, "<br>"),
+            v.candidateNote && escapeHtml(v.candidateNote).replace(/\r?\n/g, "<br>"),
+            !/phản hồi Có, Không hoặc Có thể/i.test(invitationBody) && "Bạn vui lòng chọn Có, Không hoặc Có thể trên lời mời lịch để phản hồi.",
+            "Nếu cần đổi lịch, bạn có thể đề xuất thời gian mới trên lịch hoặc liên hệ người tổ chức.",
+          ].filter(Boolean).join("<br><br>"),
           start: { dateTime: v.startAt, timeZone: v.timezone },
           end: { dateTime: v.endAt, timeZone: v.timezone },
           location: v.location,

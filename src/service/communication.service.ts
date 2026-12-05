@@ -1583,7 +1583,19 @@ export class MailService {
       }),
       b,
     );
-    const a = await appAccess(this.repository, u, aid, true);
+    const a = await appAccess(this.repository, u, aid);
+    if (u.role !== "HR_LEAD" && a.ownerId !== u.id) {
+      const activeTalent = !v.replyToMessageId && !v.interviewId && a.status === "REJECTED"
+        && await this.repository.application.count({
+          where: {
+            id: aid,
+            status: "REJECTED",
+            jobGroup: { groupId: u.groupId! },
+            talent: { is: { revokedAt: null, expiresAt: { gt: new Date() } } },
+          },
+        });
+      requireThat(activeTalent, "Chỉ người phụ trách hoặc trưởng nhóm được gửi email cho hồ sơ này.", "forbidden");
+    }
     const interview = v.interviewId
       ? await this.repository.interview.findFirst({
           where: { id: v.interviewId, applicationId: aid, status: "SCHEDULED" },

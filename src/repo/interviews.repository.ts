@@ -29,6 +29,10 @@ export class InterviewsRepository {
     return this.db.interview;
   }
 
+  get template() {
+    return this.db.template;
+  }
+
   get transaction(): Db["$transaction"] {
     return this.db.$transaction.bind(this.db);
   }

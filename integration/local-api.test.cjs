@@ -1,7 +1,7 @@
 const { before, after, test } = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash, randomBytes, randomUUID } = require("node:crypto");
-const { PrismaClient } = require("@prisma/client");
+const { Prisma, PrismaClient } = require("@prisma/client");
 const { Test } = require("@nestjs/testing");
 const request = require("supertest");
 const bcrypt = require("bcryptjs");
@@ -387,5 +387,37 @@ test("only the owner can delete a draft job, including its allocations", async (
     await db.jobAssignment.deleteMany({ where: { jobGroup: { jobId: draft.id } } });
     await db.jobGroup.deleteMany({ where: { jobId: draft.id } });
     await db.job.deleteMany({ where: { id: draft.id } });
+  }
+});
+
+test("Talent skills match case-insensitively without matching partial tokens", async () => {
+  const recruiter = await db.user.findUniqueOrThrow({ where: { id: ids.get("recruiter1") } });
+  const entry = await db.talentEntry.findFirstOrThrow({
+    where: { revokedAt: null, expiresAt: { gt: new Date() }, application: {
+      status: "REJECTED", jobGroup: { groupId: recruiter.groupId },
+    } },
+    include: { application: true },
+  });
+
+  try {
+    await db.application.update({
+      where: { id: entry.applicationId },
+      data: { skills: ["Playwright", "TypeScript"] },
+    });
+    const matching = await get("recruiter1", "/talent-pool")
+      .query({ skills: "playwright,TYPESCRIPT", includeTotal: "true", limit: 100 })
+      .expect(200);
+    assert.ok(matching.body.data.some(row => row.id === entry.id));
+    assert.equal(matching.body.data.find(row => row.id === entry.id).application.skills[0], "Playwright");
+
+    const partial = await get("recruiter1", "/talent-pool")
+      .query({ skills: "play", includeTotal: "true", limit: 100 })
+      .expect(200);
+    assert.ok(!partial.body.data.some(row => row.id === entry.id));
+  } finally {
+    await db.application.update({
+      where: { id: entry.applicationId },
+      data: { skills: entry.application.skills ?? Prisma.DbNull },
+    });
   }
 });
