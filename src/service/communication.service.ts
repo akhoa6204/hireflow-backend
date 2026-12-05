@@ -31,7 +31,10 @@ import {
   localSampleDocumentsEnabled,
 } from "../common/demo-document";
 import { cvContentType, PDF_MIME } from "../common/cv-content";
-import { ConfigValues, inheritedConfig } from "../common/system-config-registry";
+import {
+  ConfigValues,
+  inheritedConfig,
+} from "../common/system-config-registry";
 import { SystemConfigService } from "./system-config.service";
 import { cloudOptions, cvLimit, storeCv, removeCv } from "../common/cv-storage";
 import type { Response } from "express";
@@ -146,7 +149,13 @@ export class SourcesService {
     private intake: IntakeService,
     private readonly config?: SystemConfigService,
   ) {}
-  async store(r: Intake, name: string, _mime: string, buf: Buffer, config?: ConfigValues) {
+  async store(
+    r: Intake,
+    name: string,
+    _mime: string,
+    buf: Buffer,
+    config?: ConfigValues,
+  ) {
     return storeCv(r.id, name, buf, config);
   }
   async process(r: Intake, jg: string, attachmentIndex?: number) {
@@ -503,7 +512,7 @@ export class SourcesService {
   @Cron("*/2 * * * *")
   async sync() {
     if (this.busy) return;
-    const config = await this.config?.snapshot() ?? inheritedConfig();
+    const config = (await this.config?.snapshot()) ?? inheritedConfig();
     if (this.busy || !config.GOOGLE_ENABLED || !config.SYNC_ENABLED) return;
     this.busy = true;
     try {
@@ -1585,16 +1594,23 @@ export class MailService {
     );
     const a = await appAccess(this.repository, u, aid);
     if (u.role !== "HR_LEAD" && a.ownerId !== u.id) {
-      const activeTalent = !v.replyToMessageId && !v.interviewId && a.status === "REJECTED"
-        && await this.repository.application.count({
+      const activeTalent =
+        !v.replyToMessageId &&
+        !v.interviewId &&
+        a.status === "REJECTED" &&
+        (await this.repository.application.count({
           where: {
             id: aid,
             status: "REJECTED",
             jobGroup: { groupId: u.groupId! },
             talent: { is: { revokedAt: null, expiresAt: { gt: new Date() } } },
           },
-        });
-      requireThat(activeTalent, "Chỉ người phụ trách hoặc trưởng nhóm được gửi email cho hồ sơ này.", "forbidden");
+        }));
+      requireThat(
+        activeTalent,
+        "Chỉ người phụ trách hoặc trưởng nhóm được gửi email cho hồ sơ này.",
+        "forbidden",
+      );
     }
     const interview = v.interviewId
       ? await this.repository.interview.findFirst({
@@ -1635,17 +1651,20 @@ export class MailService {
       ? "Re: " + parent.subject.replace(/^Re:\s*/i, "")
       : v.subject;
     try {
-      const raw = await brandedCandidateMail({
-        to: a.candidate.normalizedEmail,
-        from: ga.email,
-        subject,
-        body: v.body,
-        schedule: interview
-          ? candidateInterviewSchedule(interview, a.job.title)
-          : undefined,
-        inReplyTo: parent?.rfcMessageId ?? undefined,
-        references: parent?.referencesHeader ?? undefined,
-      }, await this.config?.snapshot());
+      const raw = await brandedCandidateMail(
+        {
+          to: a.candidate.normalizedEmail,
+          from: ga.email,
+          subject,
+          body: v.body,
+          schedule: interview
+            ? candidateInterviewSchedule(interview, a.job.title)
+            : undefined,
+          inReplyTo: parent?.rfcMessageId ?? undefined,
+          references: parent?.referencesHeader ?? undefined,
+        },
+        await this.config?.snapshot(),
+      );
       const sent = await gmail.users.messages.send({
         userId: "me",
         requestBody: { raw, threadId: parent?.threadId },

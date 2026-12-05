@@ -35,43 +35,64 @@ export class JobsService {
     q: any,
   ) {
     const p = page(q);
-    const filters = parse(z.object({
-      status: z.nativeEnum(JobStatus).optional(),
-      search: z.string().trim().min(1).max(120).optional(),
-      groupId: id.optional(),
-      assigned: z.enum(["true", "false"]).optional(),
-      includeTotal: z.enum(["true", "false"]).optional(),
-    }), q);
+    const filters = parse(
+      z.object({
+        status: z.nativeEnum(JobStatus).optional(),
+        search: z.string().trim().min(1).max(120).optional(),
+        groupId: id.optional(),
+        assigned: z.enum(["true", "false"]).optional(),
+        includeTotal: z.enum(["true", "false"]).optional(),
+      }),
+      q,
+    );
     const scope: Prisma.JobWhereInput =
-        u.role === "ADMIN"
-          ? {}
-          : {
-              OR: [
-                { ownerId: u.id },
-                {
-                  groups: {
-                    some: {
-                      groupId:
-                        u.groupId || "00000000-0000-0000-0000-000000000000",
-                      active: true,
-                    },
+      u.role === "ADMIN"
+        ? {}
+        : {
+            OR: [
+              { ownerId: u.id },
+              {
+                groups: {
+                  some: {
+                    groupId:
+                      u.groupId || "00000000-0000-0000-0000-000000000000",
+                    active: true,
                   },
                 },
-              ],
-            };
+              },
+            ],
+          };
     const search = filters.search;
     const where: Prisma.JobWhereInput = {
       AND: [
         scope,
         { status: filters.status },
-        ...(filters.groupId ? [{ groups: { some: { groupId: filters.groupId, active: true } } }] : []),
-        ...(filters.assigned === "true" ? [{
-          groups: { some: { active: true, groupId: u.groupId ?? "00000000-0000-0000-0000-000000000000" } },
-        }] : []),
-        ...(search ? [{ OR: [
-          { code: { contains: search, mode: "insensitive" as const } },
-          { title: { contains: search, mode: "insensitive" as const } },
-        ] }] : []),
+        ...(filters.groupId
+          ? [{ groups: { some: { groupId: filters.groupId, active: true } } }]
+          : []),
+        ...(filters.assigned === "true"
+          ? [
+              {
+                groups: {
+                  some: {
+                    active: true,
+                    groupId:
+                      u.groupId ?? "00000000-0000-0000-0000-000000000000",
+                  },
+                },
+              },
+            ]
+          : []),
+        ...(search
+          ? [
+              {
+                OR: [
+                  { code: { contains: search, mode: "insensitive" as const } },
+                  { title: { contains: search, mode: "insensitive" as const } },
+                ],
+              },
+            ]
+          : []),
       ],
     };
     const rows = this.repository.job.findMany({
@@ -82,7 +103,10 @@ export class JobsService {
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     });
     if (filters.includeTotal !== "true") return rows;
-    const [data, total] = await Promise.all([rows, this.repository.job.count({ where })]);
+    const [data, total] = await Promise.all([
+      rows,
+      this.repository.job.count({ where }),
+    ]);
     return { data, meta: { ...p, total } };
   }
 
@@ -151,14 +175,26 @@ export class JobsService {
           select: { ownerId: true, status: true },
         });
         requireThat(job, "Job not found", "missing");
-        requireThat(job.ownerId === actor.id, "Job owner required", "forbidden");
-        requireThat(job.status === "DRAFT", "Chỉ có thể xóa vị trí ở trạng thái Bản nháp.", "conflict");
+        requireThat(
+          job.ownerId === actor.id,
+          "Job owner required",
+          "forbidden",
+        );
+        requireThat(
+          job.status === "DRAFT",
+          "Chỉ có thể xóa vị trí ở trạng thái Bản nháp.",
+          "conflict",
+        );
 
         const [applications, mappings] = await Promise.all([
           tx.application.count({ where: { jobId } }),
           tx.formMapping.count({ where: { jobGroup: { jobId } } }),
         ]);
-        requireThat(!applications && !mappings, "Vị trí đang có hồ sơ hoặc liên kết biểu mẫu.", "conflict");
+        requireThat(
+          !applications && !mappings,
+          "Vị trí đang có hồ sơ hoặc liên kết biểu mẫu.",
+          "conflict",
+        );
 
         await tx.jobAssignment.deleteMany({ where: { jobGroup: { jobId } } });
         await tx.jobGroup.deleteMany({ where: { jobId } });
@@ -166,7 +202,10 @@ export class JobsService {
         return { ok: true };
       });
     } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2003") {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === "P2003"
+      ) {
         requireThat(false, "Vị trí đang có dữ liệu liên kết.", "conflict");
       }
       throw error;
@@ -211,11 +250,7 @@ export class JobsService {
     return this.repository.transaction(async (t) => {
       await t.$queryRaw`SELECT id FROM "Job" WHERE id=${jid}::uuid FOR UPDATE`;
       const j = await t.job.findUnique({ where: { id: jid } });
-      requireThat(
-        j && j.ownerId === u.id,
-        "Job owner required",
-        "forbidden",
-      );
+      requireThat(j && j.ownerId === u.id, "Job owner required", "forbidden");
       const sum = await t.jobGroup.aggregate({
         where: { jobId: jid, active: true },
         _sum: { quota: true },
@@ -256,8 +291,11 @@ export class JobsService {
       where: { id: jobId },
       select: { ownerId: true, status: true },
     });
-    requireThat(job &&
-      (actor.role === "ADMIN" || job.ownerId === actor.id), "Cannot allocate", "forbidden");
+    requireThat(
+      job && (actor.role === "ADMIN" || job.ownerId === actor.id),
+      "Cannot allocate",
+      "forbidden",
+    );
     return this.repository.group.findMany({
       where: { jobGroups: { none: { jobId, active: true } } },
       select: { id: true, name: true },
@@ -275,15 +313,17 @@ export class JobsService {
     b: any,
   ) {
     const { quota, addOnly } = parse(
-      z.object({ quota: z.number().int().positive(), addOnly: z.boolean().optional() }),
+      z.object({
+        quota: z.number().int().positive(),
+        addOnly: z.boolean().optional(),
+      }),
       b,
     );
     return this.repository.transaction(async (t) => {
       await t.$queryRaw`SELECT id FROM "Job" WHERE id=${jid}::uuid FOR UPDATE`;
       const j = await t.job.findUnique({ where: { id: jid } });
       requireThat(
-        j &&
-          (u.role === "ADMIN" || j.ownerId === u.id),
+        j && (u.role === "ADMIN" || j.ownerId === u.id),
         "Cannot allocate",
         "forbidden",
       );
@@ -292,7 +332,11 @@ export class JobsService {
           where: { jobId_groupId: { jobId: jid, groupId: gid } },
           select: { active: true },
         });
-        requireThat(!existing?.active, "Nhóm đã được phân bổ. Bấm vào số ở cột Chỉ tiêu để cập nhật.", "conflict");
+        requireThat(
+          !existing?.active,
+          "Nhóm đã được phân bổ. Bấm vào số ở cột Chỉ tiêu để cập nhật.",
+          "conflict",
+        );
       }
       const sum = await t.jobGroup.aggregate({
         where: { jobId: jid, active: true, groupId: { not: gid } },
@@ -318,23 +362,42 @@ export class JobsService {
   async unallocate(actor: User, jobId: string, groupId: string) {
     parse(id, jobId);
     parse(id, groupId);
-    return this.repository.transaction(async tx => {
-      await tx.$queryRaw`SELECT id FROM "Job" WHERE id=${jobId}::uuid FOR UPDATE`;
-      const allocation = await tx.jobGroup.findUnique({
-        where: { jobId_groupId: { jobId, groupId } },
-        include: { job: { select: { ownerId: true, status: true } } },
-      });
-      requireThat(allocation, "Allocation not found", "missing");
-      requireThat(actor.role === "ADMIN" || allocation.job.ownerId === actor.id, "Cannot remove allocation", "forbidden");
-      if (!allocation.active) return { ok: true };
-      const [applications, mappings] = await Promise.all([
-        tx.application.count({ where: { jobGroupId: allocation.id } }),
-        tx.formMapping.count({ where: { jobGroupId: allocation.id, form: { status: "CONNECTED" } } }),
-      ]);
-      requireThat(!applications && !mappings, "Allocation has application history or connected Forms", "conflict");
-      await tx.jobAssignment.updateMany({ where: { jobGroupId: allocation.id }, data: { active: false } });
-      await tx.jobGroup.update({ where: { id: allocation.id }, data: { active: false } });
-      return { ok: true };
-    }, { isolationLevel: "Serializable" });
+    return this.repository.transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "Job" WHERE id=${jobId}::uuid FOR UPDATE`;
+        const allocation = await tx.jobGroup.findUnique({
+          where: { jobId_groupId: { jobId, groupId } },
+          include: { job: { select: { ownerId: true, status: true } } },
+        });
+        requireThat(allocation, "Allocation not found", "missing");
+        requireThat(
+          actor.role === "ADMIN" || allocation.job.ownerId === actor.id,
+          "Cannot remove allocation",
+          "forbidden",
+        );
+        if (!allocation.active) return { ok: true };
+        const [applications, mappings] = await Promise.all([
+          tx.application.count({ where: { jobGroupId: allocation.id } }),
+          tx.formMapping.count({
+            where: { jobGroupId: allocation.id, form: { status: "CONNECTED" } },
+          }),
+        ]);
+        requireThat(
+          !applications && !mappings,
+          "Allocation has application history or connected Forms",
+          "conflict",
+        );
+        await tx.jobAssignment.updateMany({
+          where: { jobGroupId: allocation.id },
+          data: { active: false },
+        });
+        await tx.jobGroup.update({
+          where: { id: allocation.id },
+          data: { active: false },
+        });
+        return { ok: true };
+      },
+      { isolationLevel: "Serializable" },
+    );
   }
 }

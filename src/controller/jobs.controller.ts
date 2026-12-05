@@ -19,7 +19,11 @@ export class JobsController {
 
   @Roles("ADMIN", "HR_LEAD")
   @Delete("jobs/:id/groups/:groupId")
-  unallocate(@Actor() actor: User, @Param("id") jobId: string, @Param("groupId") groupId: string) {
+  unallocate(
+    @Actor() actor: User,
+    @Param("id") jobId: string,
+    @Param("groupId") groupId: string,
+  ) {
     return this.service.unallocate(actor, jobId, groupId);
   }
 

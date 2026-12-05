@@ -1,4 +1,14 @@
-import { Controller, Delete, Get, Patch, Post, Put, Body, Param, Query } from "@nestjs/common";
+import {
+  Controller,
+  Delete,
+  Get,
+  Patch,
+  Post,
+  Put,
+  Body,
+  Param,
+  Query,
+} from "@nestjs/common";
 import { User } from "@prisma/client";
 import { Actor, Roles } from "../common/core";
 import { OrganizationService } from "../service/organization.service";
@@ -39,19 +49,31 @@ export class OrganizationController {
 
   @Roles("ADMIN")
   @Patch("users/:id")
-  updateUser(@Actor() actor: User, @Param("id") userId: string, @Body() body: unknown) {
+  updateUser(
+    @Actor() actor: User,
+    @Param("id") userId: string,
+    @Body() body: unknown,
+  ) {
     return this.service.updateUser(actor, userId, body);
   }
 
   @Roles("ADMIN", "HR_LEAD")
   @Post("users/:id/handover")
-  handover(@Actor() actor: User, @Param("id") userId: string, @Body() body: unknown) {
+  handover(
+    @Actor() actor: User,
+    @Param("id") userId: string,
+    @Body() body: unknown,
+  ) {
     return this.service.handover(actor, userId, body);
   }
 
   @Roles("ADMIN", "HR_LEAD")
   @Delete("groups/:id/members/:userId")
-  removeMember(@Actor() actor: User, @Param("id") groupId: string, @Param("userId") userId: string) {
+  removeMember(
+    @Actor() actor: User,
+    @Param("id") groupId: string,
+    @Param("userId") userId: string,
+  ) {
     return this.service.removeMember(actor, groupId, userId);
   }
 

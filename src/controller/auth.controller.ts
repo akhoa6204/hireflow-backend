@@ -70,7 +70,11 @@ export class AuthController {
   }
 
   @Post("me/password")
-  changePassword(@Actor() actor: User, @Req() request: { authSessionId: string }, @Body() body: unknown) {
+  changePassword(
+    @Actor() actor: User,
+    @Req() request: { authSessionId: string },
+    @Body() body: unknown,
+  ) {
     return this.service.changePassword(actor, request.authSessionId, body);
   }
 }

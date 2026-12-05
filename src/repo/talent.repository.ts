@@ -26,7 +26,12 @@ export class TalentRepository {
     return this.db.talentEntry;
   }
 
-  async findTalentApplicationIdsBySkills(groupId: string, requested: string[], target: string[], now: Date) {
+  async findTalentApplicationIdsBySkills(
+    groupId: string,
+    requested: string[],
+    target: string[],
+    now: Date,
+  ) {
     const skillArray = (skills: string[]) =>
       Prisma.sql`ARRAY[${Prisma.join(skills.map((skill) => Prisma.sql`lower(${skill})`))}]::text[]`;
     const rows = await this.db.$queryRaw<{ id: string }[]>`
