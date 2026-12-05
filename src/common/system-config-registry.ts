@@ -48,6 +48,9 @@ const web = plain.refine((value) => {
   }
 });
 const host = plain.regex(/^(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)?$/i);
+export const cloudinaryRootFolder = z.string().trim().min(1).max(120)
+  .regex(/^[a-z0-9_-]+(?:\/[a-z0-9_-]+)*$/i);
+
 export const registry = {
   GOOGLE_CLIENT_ID: field("google", "Google OAuth Client ID", plain),
   GOOGLE_CLIENT_SECRET: field(
@@ -76,6 +79,12 @@ export const registry = {
     sensitive,
     "",
     true,
+  ),
+  CLOUDINARY_ROOT_FOLDER: field(
+    "cloudinary",
+    "Thư mục gốc lưu tài liệu",
+    cloudinaryRootFolder,
+    "hrflow",
   ),
   SMTP_HOST: field("smtp", "Máy chủ SMTP", host),
   SMTP_PORT: field(

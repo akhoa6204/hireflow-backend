@@ -1,4 +1,4 @@
-import { BadGatewayException, Injectable } from "@nestjs/common";
+import { BadGatewayException, Injectable, Logger } from "@nestjs/common";
 import { User, GoogleAccount, Intake, Prisma } from "@prisma/client";
 import { Cron } from "@nestjs/schedule";
 import { google } from "googleapis";
@@ -149,15 +149,6 @@ export class SourcesService {
     private intake: IntakeService,
     private readonly config?: SystemConfigService,
   ) {}
-  async store(
-    r: Intake,
-    name: string,
-    _mime: string,
-    buf: Buffer,
-    config?: ConfigValues,
-  ) {
-    return storeCv(r.id, name, buf, config);
-  }
   async process(r: Intake, jg: string, attachmentIndex?: number) {
     const a = await this.repository.googleAccount.findUnique({
       where: { userId: r.sourceOwnerId },
@@ -175,7 +166,6 @@ export class SourcesService {
     );
     let buf: Buffer;
     let name: string;
-    let mime: string;
     if (r.source === "GMAIL") {
       const gmail = google.gmail({ version: "v1", auth });
       const m = await gmail.users.messages.get({
@@ -191,7 +181,6 @@ export class SourcesService {
       ];
       requireThat(f && f.body?.size <= cvLimit, "CV missing or too large");
       name = f.filename;
-      mime = f.mimeType;
       const data = f.body.attachmentId
         ? (
             await gmail.users.messages.attachments.get({
@@ -208,30 +197,36 @@ export class SourcesService {
         r.source === "GOOGLE_FORMS" && p.cv?.fileId,
         "Invalid form CV",
       );
-      ({ name, mime, buf } = await this.readFormCv(auth, p.cv.fileId));
+      ({ name, buf } = await this.readFormCv(auth, p.cv.fileId));
     }
     const config = await this.config?.snapshot();
-    const doc = await this.store(r, name, mime, buf, config);
-    const result = await this.intake.importReceipt(r.id, jg, person, doc);
-    if (
-      "applicationId" in result &&
-      result.applicationId &&
-      r.source === "GMAIL"
-    )
-      await this.repository.emailMessage.updateMany({
-        where: { googleAccountId: a.id, externalId: r.externalRef },
-        data: {
-          applicationId: result.applicationId,
-          classification: "APPLICATION",
-        },
-      });
-    if (
-      !(await this.repository.document.findUnique({
-        where: { storageKey: doc.storageKey },
-      }))
-    )
-      await removeCv(doc.storageKey, config);
-    return result;
+    const doc = await storeCv(name, buf, config);
+    try {
+      const result = await this.intake.importReceipt(r.id, jg, person, doc);
+      if (
+        "applicationId" in result &&
+        result.applicationId &&
+        r.source === "GMAIL"
+      )
+        await this.repository.emailMessage.updateMany({
+          where: { googleAccountId: a.id, externalId: r.externalRef },
+          data: {
+            applicationId: result.applicationId,
+            classification: "APPLICATION",
+          },
+        });
+      return result;
+    } finally {
+      try {
+        const saved = await this.repository.document.findUnique({
+          where: { storageKey: doc.storageKey },
+          select: { id: true },
+        });
+        if (!saved) await removeCv(doc.storageKey, config);
+      } catch {
+        Logger.warn(`Không thể xác nhận hoặc dọn tệp CV ${doc.storageKey}`, SourcesService.name);
+      }
+    }
   }
   async readFormCv(
     auth: Awaited<ReturnType<GoogleService["auth"]>>,
