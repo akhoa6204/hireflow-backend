@@ -20,7 +20,10 @@ import { demoDocumentEnabled } from "../common/demo-document";
 
 @Injectable()
 export class OrganizationService {
-  constructor(private readonly repository: OrganizationRepository, private readonly config?: SystemConfigService) {}
+  constructor(
+    private readonly repository: OrganizationRepository,
+    private readonly config?: SystemConfigService,
+  ) {}
 
   list(
     u: User,
@@ -53,7 +56,11 @@ export class OrganizationService {
   async userDetail(actor: User, userId: string) {
     parse(id, userId);
     const isAdmin = actor.role === "ADMIN";
-    requireThat(isAdmin || (actor.role === "HR_LEAD" && actor.groupId), "User not found", "missing");
+    requireThat(
+      isAdmin || (actor.role === "HR_LEAD" && actor.groupId),
+      "User not found",
+      "missing",
+    );
     const user = await this.repository.user.findFirst({
       where: { id: userId, ...(isAdmin ? {} : { groupId: actor.groupId }) },
       select: { ...safeUser, group: { select: { id: true, name: true } } },
@@ -64,10 +71,18 @@ export class OrganizationService {
 
   async groupDetail(actor: User, groupId: string) {
     parse(id, groupId);
-    requireThat(actor.role === "ADMIN" || actor.groupId === groupId, "Group not found", "missing");
+    requireThat(
+      actor.role === "ADMIN" || actor.groupId === groupId,
+      "Group not found",
+      "missing",
+    );
     const group = await this.repository.group.findUnique({
       where: { id: groupId },
-      select: { id: true, name: true, users: { select: safeUser, orderBy: { fullName: "asc" } } },
+      select: {
+        id: true,
+        name: true,
+        users: { select: safeUser, orderBy: { fullName: "asc" } },
+      },
     });
     requireThat(group, "Group not found", "missing");
     return group;
@@ -82,69 +97,172 @@ export class OrganizationService {
   async updateUser(actor: User, userId: string, body: unknown) {
     requireThat(actor.role === "ADMIN", "Forbidden", "forbidden");
     parse(id, userId);
-    const { fullName, role } = parse(z.object({
-      fullName: z.string().trim().min(1).max(120),
-      role: z.enum(["ADMIN", "HR_LEAD", "RECRUITER"]).optional(),
-    }), body);
-    return this.repository.transaction(async tx => {
-      const user = await tx.user.findUnique({ where: { id: userId }, select: { role: true } });
-      requireThat(user, "User not found", "missing");
-      requireThat(!role || role === user.role, "Existing account roles are fixed", "conflict");
-      return tx.user.update({ where: { id: userId }, data: { fullName }, select: safeUser });
-    }, { isolationLevel: "Serializable" });
+    const { fullName, role } = parse(
+      z.object({
+        fullName: z.string().trim().min(1).max(120),
+        role: z.enum(["ADMIN", "HR_LEAD", "RECRUITER"]).optional(),
+      }),
+      body,
+    );
+    return this.repository.transaction(
+      async (tx) => {
+        const user = await tx.user.findUnique({
+          where: { id: userId },
+          select: { role: true },
+        });
+        requireThat(user, "User not found", "missing");
+        requireThat(
+          !role || role === user.role,
+          "Existing account roles are fixed",
+          "conflict",
+        );
+        return tx.user.update({
+          where: { id: userId },
+          data: { fullName },
+          select: safeUser,
+        });
+      },
+      { isolationLevel: "Serializable" },
+    );
   }
 
   async removeMember(actor: User, groupId: string, userId: string) {
     parse(id, groupId);
     parse(id, userId);
-    requireThat(actor.role === "ADMIN" || (actor.role === "HR_LEAD" && actor.groupId === groupId), "Group forbidden", "forbidden");
-    return this.repository.transaction(async tx => {
-      await tx.$queryRaw`SELECT id FROM "Group" WHERE id=${groupId}::uuid FOR UPDATE`;
-      const member = await tx.user.findFirst({ where: { id: userId, groupId }, select: { role: true } });
-      requireThat(member, "Member not found", "missing");
-      requireThat(actor.role === "ADMIN" || member.role === "RECRUITER", "Only recruiters", "forbidden");
-      const [forms, applications, jobs, interviews] = await Promise.all([
-        tx.formMapping.count({ where: { jobGroup: { groupId }, form: { status: "CONNECTED", googleAccount: { userId } } } }),
-        tx.application.count({ where: { ownerId: userId, jobGroup: { groupId }, status: { notIn: ["HIRED", "REJECTED", "WITHDRAWN"] } } }),
-        tx.job.count({ where: { ownerId: userId, status: { not: "CLOSED" } } }),
-        tx.interview.count({ where: { organizerId: userId, status: { in: ["PENDING", "SCHEDULED"] } } }),
-      ]);
-      requireThat(!forms && !applications && !jobs && !interviews, "Handover required", "conflict");
-      await tx.user.update({ where: { id: userId }, data: { groupId: null } });
-      return { ok: true };
-    }, { isolationLevel: "Serializable" });
+    requireThat(
+      actor.role === "ADMIN" ||
+        (actor.role === "HR_LEAD" && actor.groupId === groupId),
+      "Group forbidden",
+      "forbidden",
+    );
+    return this.repository.transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "Group" WHERE id=${groupId}::uuid FOR UPDATE`;
+        const member = await tx.user.findFirst({
+          where: { id: userId, groupId },
+          select: { role: true },
+        });
+        requireThat(member, "Member not found", "missing");
+        requireThat(
+          actor.role === "ADMIN" || member.role === "RECRUITER",
+          "Only recruiters",
+          "forbidden",
+        );
+        const [forms, applications, jobs, interviews] = await Promise.all([
+          tx.formMapping.count({
+            where: {
+              jobGroup: { groupId },
+              form: { status: "CONNECTED", googleAccount: { userId } },
+            },
+          }),
+          tx.application.count({
+            where: {
+              ownerId: userId,
+              jobGroup: { groupId },
+              status: { notIn: ["HIRED", "REJECTED", "WITHDRAWN"] },
+            },
+          }),
+          tx.job.count({
+            where: { ownerId: userId, status: { not: "CLOSED" } },
+          }),
+          tx.interview.count({
+            where: {
+              organizerId: userId,
+              status: { in: ["PENDING", "SCHEDULED"] },
+            },
+          }),
+        ]);
+        requireThat(
+          !forms && !applications && !jobs && !interviews,
+          "Handover required",
+          "conflict",
+        );
+        await tx.user.update({
+          where: { id: userId },
+          data: { groupId: null },
+        });
+        return { ok: true };
+      },
+      { isolationLevel: "Serializable" },
+    );
   }
 
   async handover(actor: User, userId: string, body: unknown) {
     parse(id, userId);
-    const { replacementUserId } = parse(z.object({ replacementUserId: id }), body);
+    const { replacementUserId } = parse(
+      z.object({ replacementUserId: id }),
+      body,
+    );
     requireThat(userId !== replacementUserId, "Select a different recruiter");
-    requireThat(actor.role === "ADMIN" || actor.role === "HR_LEAD", "Forbidden", "forbidden");
-    return this.repository.transaction(async tx => {
-      await tx.$queryRaw`SELECT id FROM "User" WHERE id IN (${userId}::uuid, ${replacementUserId}::uuid) ORDER BY id FOR UPDATE`;
-      const source = await tx.user.findUnique({ where: { id: userId } });
-      const replacement = await tx.user.findUnique({ where: { id: replacementUserId } });
-      requireThat(source?.groupId && source.role === "RECRUITER" &&
-        (actor.role === "ADMIN" || actor.groupId === source.groupId), "Recruiter not found", "missing");
-      const groupId = source.groupId;
-      requireThat(replacement?.groupId === groupId && replacement.status === "ACTIVE" && replacement.role === "RECRUITER",
-        "Replacement must be an active recruiter in the same group", "conflict");
-      const where: Prisma.ApplicationWhereInput = { ownerId: userId, jobGroup: { groupId }, status: { notIn: ["HIRED", "REJECTED", "WITHDRAWN"] } };
-      const work = await tx.application.findMany({ where, select: { jobGroupId: true }, distinct: ["jobGroupId"] });
-      const jobGroupIds = work.map(application => application.jobGroupId);
-      const allowed = await tx.jobGroup.count({
-        where: { id: { in: jobGroupIds }, groupId, active: true },
-      });
-      requireThat(allowed === jobGroupIds.length, "All affected Jobs must be allocated to the group", "conflict");
-      const update = await tx.application.updateMany({ where, data: { ownerId: replacementUserId } });
-      if (update.count) {
-        await tx.operation.create({ data: {
-          key: `handover:${token()}`, type: "APPLICATION_HANDOVER", status: "SUCCEEDED",
-          payload: { actorId: actor.id, previousOwnerId: userId, replacementUserId, transferred: update.count },
-        } });
-      }
-      return { transferred: update.count };
-    }, { isolationLevel: "Serializable" });
+    requireThat(
+      actor.role === "ADMIN" || actor.role === "HR_LEAD",
+      "Forbidden",
+      "forbidden",
+    );
+    return this.repository.transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "User" WHERE id IN (${userId}::uuid, ${replacementUserId}::uuid) ORDER BY id FOR UPDATE`;
+        const source = await tx.user.findUnique({ where: { id: userId } });
+        const replacement = await tx.user.findUnique({
+          where: { id: replacementUserId },
+        });
+        requireThat(
+          source?.groupId &&
+            source.role === "RECRUITER" &&
+            (actor.role === "ADMIN" || actor.groupId === source.groupId),
+          "Recruiter not found",
+          "missing",
+        );
+        const groupId = source.groupId;
+        requireThat(
+          replacement?.groupId === groupId &&
+            replacement.status === "ACTIVE" &&
+            replacement.role === "RECRUITER",
+          "Replacement must be an active recruiter in the same group",
+          "conflict",
+        );
+        const where: Prisma.ApplicationWhereInput = {
+          ownerId: userId,
+          jobGroup: { groupId },
+          status: { notIn: ["HIRED", "REJECTED", "WITHDRAWN"] },
+        };
+        const work = await tx.application.findMany({
+          where,
+          select: { jobGroupId: true },
+          distinct: ["jobGroupId"],
+        });
+        const jobGroupIds = work.map((application) => application.jobGroupId);
+        const allowed = await tx.jobGroup.count({
+          where: { id: { in: jobGroupIds }, groupId, active: true },
+        });
+        requireThat(
+          allowed === jobGroupIds.length,
+          "All affected Jobs must be allocated to the group",
+          "conflict",
+        );
+        const update = await tx.application.updateMany({
+          where,
+          data: { ownerId: replacementUserId },
+        });
+        if (update.count) {
+          await tx.operation.create({
+            data: {
+              key: `handover:${token()}`,
+              type: "APPLICATION_HANDOVER",
+              status: "SUCCEEDED",
+              payload: {
+                actorId: actor.id,
+                previousOwnerId: userId,
+                replacementUserId,
+                transferred: update.count,
+              },
+            },
+          });
+        }
+        return { transferred: update.count };
+      },
+      { isolationLevel: "Serializable" },
+    );
   }
 
   async member(
@@ -203,7 +321,11 @@ export class OrganizationService {
 
     b: any,
   ) {
-    requireThat(!demoDocumentEnabled(), "Live SMTP invitations are disabled in fixture databases", "conflict");
+    requireThat(
+      !demoDocumentEnabled(),
+      "Live SMTP invitations are disabled in fixture databases",
+      "conflict",
+    );
     const v = parse(
       z.object({
         email,
@@ -223,7 +345,7 @@ export class OrganizationService {
       v.role !== "ADMIN" || !v.groupId,
       "Admin cannot belong to group",
     );
-    const smtp = await this.config?.snapshot() ?? inheritedConfig();
+    const smtp = (await this.config?.snapshot()) ?? inheritedConfig();
     requireThat(
       smtp.SMTP_ENABLED && smtp.SMTP_HOST && smtp.SMTP_FROM,
       "SMTP not configured",
@@ -260,11 +382,11 @@ export class OrganizationService {
     );
     try {
       await smtpTransport(smtp).sendMail({
-          from: String(smtp.SMTP_FROM),
-          to: m.email,
-          subject: "HireFlow invitation",
-          text: `Activate your account: ${process.env.APP_ORIGIN}/activate#token=${raw}`,
-        });
+        from: String(smtp.SMTP_FROM),
+        to: m.email,
+        subject: "HireFlow invitation",
+        text: `Activate your account: ${process.env.APP_ORIGIN}/activate#token=${raw}`,
+      });
     } catch {
       await this.repository.invitation.updateMany({
         where: { userId: m.id },
@@ -332,23 +454,44 @@ export class OrganizationService {
   async reactivate(actor: User, userId: string) {
     requireThat(actor.role === "ADMIN", "Forbidden", "forbidden");
     parse(id, userId);
-    return this.repository.transaction(async (tx) => {
-      const user = await tx.user.findUnique({
-        where: { id: userId },
-        select: { status: true, passwordHash: true, groupId: true, role: true },
-      });
-      requireThat(user, "User not found", "missing");
-      requireThat(user.status === "DEACTIVATED" && user.passwordHash, "Only a deactivated account with a password can be reactivated", "conflict");
-      if (user.role === "HR_LEAD" && user.groupId) {
-        await tx.$queryRaw`SELECT id FROM "Group" WHERE id=${user.groupId}::uuid FOR UPDATE`;
-        const lead = await tx.user.findFirst({
-          where: { groupId: user.groupId, id: { not: userId }, role: "HR_LEAD", status: { not: "DEACTIVATED" } },
-          select: { id: true },
+    return this.repository.transaction(
+      async (tx) => {
+        const user = await tx.user.findUnique({
+          where: { id: userId },
+          select: {
+            status: true,
+            passwordHash: true,
+            groupId: true,
+            role: true,
+          },
         });
-        requireThat(!lead, "Group already has lead", "conflict");
-      }
-      return tx.user.update({ where: { id: userId }, data: { status: "ACTIVE" }, select: safeUser });
-    }, { isolationLevel: "Serializable" });
+        requireThat(user, "User not found", "missing");
+        requireThat(
+          user.status === "DEACTIVATED" && user.passwordHash,
+          "Only a deactivated account with a password can be reactivated",
+          "conflict",
+        );
+        if (user.role === "HR_LEAD" && user.groupId) {
+          await tx.$queryRaw`SELECT id FROM "Group" WHERE id=${user.groupId}::uuid FOR UPDATE`;
+          const lead = await tx.user.findFirst({
+            where: {
+              groupId: user.groupId,
+              id: { not: userId },
+              role: "HR_LEAD",
+              status: { not: "DEACTIVATED" },
+            },
+            select: { id: true },
+          });
+          requireThat(!lead, "Group already has lead", "conflict");
+        }
+        return tx.user.update({
+          where: { id: userId },
+          data: { status: "ACTIVE" },
+          select: safeUser,
+        });
+      },
+      { isolationLevel: "Serializable" },
+    );
   }
 
   async accounts(summary = false) {

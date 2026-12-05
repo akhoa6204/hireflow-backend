@@ -33,7 +33,9 @@ export class ApplicationsController {
 
   @Roles("HR_LEAD", "RECRUITER")
   @Post("applications")
-  @UseInterceptors(FileInterceptor("cv", { limits: { fileSize: cvLimit, fields: 6 } }))
+  @UseInterceptors(
+    FileInterceptor("cv", { limits: { fileSize: cvLimit, fields: 6 } }),
+  )
   create(
     @Actor() u: User,
     @Body() body: unknown,
@@ -78,7 +80,11 @@ export class ApplicationsController {
   }
 
   @Post("applications/:id/notes")
-  addNote(@Actor() actor: User, @Param("id") applicationId: string, @Body() body: unknown) {
+  addNote(
+    @Actor() actor: User,
+    @Param("id") applicationId: string,
+    @Body() body: unknown,
+  ) {
     return this.service.addNote(actor, applicationId, body);
   }
 

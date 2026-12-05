@@ -3,7 +3,10 @@ import { User } from "@prisma/client";
 import { z } from "zod";
 import { Actor, parse, requireThat, Roles } from "../common/core";
 import { categories, ConfigValues } from "../common/system-config-registry";
-import { integrationReady, SystemConfigService } from "../service/system-config.service";
+import {
+  integrationReady,
+  SystemConfigService,
+} from "../service/system-config.service";
 import { IntegrationCheckService } from "../service/integration-check.service";
 
 const categoryDto = z.enum(categories);
@@ -13,13 +16,20 @@ const testCategoryDto = z.enum(["google", "cloudinary", "smtp"]);
 @Roles("ADMIN")
 @Controller("system-config")
 export class SystemConfigController {
-  constructor(private readonly service: SystemConfigService, private readonly checks: IntegrationCheckService) {}
+  constructor(
+    private readonly service: SystemConfigService,
+    private readonly checks: IntegrationCheckService,
+  ) {}
 
   @Get()
-  list() { return this.service.list(); }
+  list() {
+    return this.service.list();
+  }
 
   @Get("integrations/status")
-  status() { return this.checks.status(); }
+  status() {
+    return this.checks.status();
+  }
 
   @Get(":category")
   category(@Param("category") category: string) {
@@ -27,7 +37,11 @@ export class SystemConfigController {
   }
 
   @Put(":category")
-  async update(@Actor() user: User, @Param("category") category: string, @Body() body: unknown) {
+  async update(
+    @Actor() user: User,
+    @Param("category") category: string,
+    @Body() body: unknown,
+  ) {
     const group = parse(categoryDto, category);
     const { values } = parse(updateDto, body);
     let verified: ConfigValues | undefined;
@@ -45,6 +59,9 @@ export class SystemConfigController {
   @Post(":category/test")
   async test(@Param("category") category: string, @Body() body: unknown) {
     const group = parse(testCategoryDto, category);
-    return this.checks.test(group, await this.service.preview(group, parse(updateDto, body).values));
+    return this.checks.test(
+      group,
+      await this.service.preview(group, parse(updateDto, body).values),
+    );
   }
 }

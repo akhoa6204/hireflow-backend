@@ -72,7 +72,11 @@ export class SourcesController {
   }
 
   @Patch("forms/:id")
-  updateForm(@Actor() actor: User, @Param("id") formId: string, @Body() body: unknown) {
+  updateForm(
+    @Actor() actor: User,
+    @Param("id") formId: string,
+    @Body() body: unknown,
+  ) {
     return this.service.updateForm(actor, formId, body);
   }
 
@@ -87,7 +91,12 @@ export class SourcesController {
   }
 
   @Get("intakes/:id/cv")
-  formCv(@Actor() actor: User, @Param("id") intakeId: string, @Query("preview") preview: string, @Res() response: any) {
+  formCv(
+    @Actor() actor: User,
+    @Param("id") intakeId: string,
+    @Query("preview") preview: string,
+    @Res() response: any,
+  ) {
     return this.service.formCv(actor, intakeId, preview === "true", response);
   }
 
@@ -128,10 +137,19 @@ export class SourcesController {
 
   @Get("inbox/messages/:id/attachments/:index")
   attachment(
-    @Actor() actor: User, @Param("id") messageId: string, @Param("index") index: string,
-    @Query("preview") preview: string | undefined, @Res() response: any,
+    @Actor() actor: User,
+    @Param("id") messageId: string,
+    @Param("index") index: string,
+    @Query("preview") preview: string | undefined,
+    @Res() response: any,
   ) {
-    return this.service.attachment(actor, messageId, index, preview === "true", response);
+    return this.service.attachment(
+      actor,
+      messageId,
+      index,
+      preview === "true",
+      response,
+    );
   }
 
   @Post("intakes/:id/approve")
