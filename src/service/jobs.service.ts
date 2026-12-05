@@ -22,8 +22,7 @@ export const jobTransitions: Record<JobStatus, JobStatus[]> = {
   DRAFT: ["OPEN"],
   OPEN: ["ON_HOLD", "CLOSED"],
   ON_HOLD: ["OPEN", "CLOSED"],
-  CLOSED: ["OPEN", "ARCHIVED"],
-  ARCHIVED: [],
+  CLOSED: ["OPEN"],
 };
 
 @Injectable()
@@ -181,7 +180,7 @@ export class JobsService {
       await t.$queryRaw`SELECT id FROM "Job" WHERE id=${jid}::uuid FOR UPDATE`;
       const j = await t.job.findUnique({ where: { id: jid } });
       requireThat(
-        j && j.ownerId === u.id && j.status !== "ARCHIVED",
+        j && j.ownerId === u.id,
         "Job owner required",
         "forbidden",
       );
@@ -225,7 +224,7 @@ export class JobsService {
       where: { id: jobId },
       select: { ownerId: true, status: true },
     });
-    requireThat(job && job.status !== "ARCHIVED" &&
+    requireThat(job &&
       (actor.role === "ADMIN" || job.ownerId === actor.id), "Cannot allocate", "forbidden");
     return this.repository.group.findMany({
       where: { jobGroups: { none: { jobId, active: true } } },
@@ -252,7 +251,6 @@ export class JobsService {
       const j = await t.job.findUnique({ where: { id: jid } });
       requireThat(
         j &&
-          j.status !== "ARCHIVED" &&
           (u.role === "ADMIN" || j.ownerId === u.id),
         "Cannot allocate",
         "forbidden",
@@ -297,7 +295,6 @@ export class JobsService {
       requireThat(allocation, "Allocation not found", "missing");
       requireThat(actor.role === "ADMIN" || allocation.job.ownerId === actor.id, "Cannot remove allocation", "forbidden");
       if (!allocation.active) return { ok: true };
-      requireThat(allocation.job.status !== "ARCHIVED", "Job is archived", "conflict");
       const [applications, mappings] = await Promise.all([
         tx.application.count({ where: { jobGroupId: allocation.id } }),
         tx.formMapping.count({ where: { jobGroupId: allocation.id, form: { status: "CONNECTED" } } }),

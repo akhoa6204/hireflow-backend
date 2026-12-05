@@ -21,7 +21,6 @@ enum JobStatus {
   OPEN
   ON_HOLD
   CLOSED
-  ARCHIVED
 }
 enum AppStatus {
   SCREENING

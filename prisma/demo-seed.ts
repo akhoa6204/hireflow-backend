@@ -132,7 +132,7 @@ const jobs = [
     ["ERP", "Consulting", "Reporting"],
     2,
     [0, 2],
-    "ARCHIVED",
+    "CLOSED",
   ],
   [
     "Software Engineer Intern",
@@ -301,7 +301,7 @@ export async function seedDemo(
             description: `Tham gia đội ${department} tại TP. Hồ Chí Minh. Phụ trách triển khai, kiểm thử và cải tiến hệ thống. Yêu cầu: ${skills.join(", ")}.`,
             level: i === 11 ? "Intern" : i % 3 ? "Mid-level" : "Senior",
             deadline: day(
-              i === 0 || status === "CLOSED" || status === "ARCHIVED"
+              i === 0 || status === "CLOSED"
                 ? -3
                 : 14 + i,
             ),
@@ -319,7 +319,7 @@ export async function seedDemo(
             id: demoId(`assignment:${a.id}:${index}`),
             jobGroupId: a.id,
             userId: recruiterId(recruiter(a.group, index)),
-            active: !["ARCHIVED", "CLOSED"].includes(jobs[a.job][5]),
+            active: jobs[a.job][5] !== "CLOSED",
           })),
         ),
         skipDuplicates: true,

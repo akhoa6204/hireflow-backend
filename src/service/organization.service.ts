@@ -106,7 +106,7 @@ export class OrganizationService {
       const [forms, applications, jobs, interviews] = await Promise.all([
         tx.formMapping.count({ where: { jobGroup: { groupId }, form: { status: "CONNECTED", googleAccount: { userId } } } }),
         tx.application.count({ where: { ownerId: userId, jobGroup: { groupId }, status: { notIn: ["HIRED", "REJECTED", "WITHDRAWN"] } } }),
-        tx.job.count({ where: { ownerId: userId, status: { notIn: ["CLOSED", "ARCHIVED"] } } }),
+        tx.job.count({ where: { ownerId: userId, status: { not: "CLOSED" } } }),
         tx.interview.count({ where: { organizerId: userId, status: { in: ["PENDING", "SCHEDULED"] } } }),
       ]);
       requireThat(!forms && !applications && !jobs && !interviews, "Handover required", "conflict");
@@ -293,7 +293,7 @@ export class OrganizationService {
           },
         });
         const jobs = await t.job.count({
-          where: { ownerId: uid, status: { notIn: ["CLOSED", "ARCHIVED"] } },
+          where: { ownerId: uid, status: { not: "CLOSED" } },
         });
         const interviews = await t.interview.count({
           where: { organizerId: uid, status: { in: ["PENDING", "SCHEDULED"] } },
