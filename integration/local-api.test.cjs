@@ -364,3 +364,28 @@ test("password changes hash the new value, preserve the current session and revo
     await db.user.delete({ where: { id: user.id } });
   }
 });
+
+test("only the owner can delete a draft job, including its allocations", async () => {
+  const owner = await db.user.findUniqueOrThrow({ where: { id: ids.get("lead1") } });
+  const draft = (await post("lead1", "/jobs").send({
+    title: "Draft deletion test", department: "QA", level: "Junior",
+    description: "Draft fixture.", skills: [], headcount: 2,
+  }).expect(201)).body;
+  const remove = (identity, id) => http.delete("/api/v1/jobs/" + id)
+    .set("Authorization", "Bearer " + tokens.get(identity));
+  try {
+    await http.put("/api/v1/jobs/" + draft.id + "/groups/" + owner.groupId)
+      .set("Authorization", "Bearer " + tokens.get("lead1")).send({ quota: 1 }).expect(200);
+    await remove("lead2", draft.id).expect(403);
+    await db.job.update({ where: { id: draft.id }, data: { status: "OPEN" } });
+    await remove("lead1", draft.id).expect(409);
+    await db.job.update({ where: { id: draft.id }, data: { status: "DRAFT" } });
+    await remove("lead1", draft.id).expect(200);
+    assert.equal(await db.job.findUnique({ where: { id: draft.id } }), null);
+    assert.equal(await db.jobGroup.count({ where: { jobId: draft.id } }), 0);
+  } finally {
+    await db.jobAssignment.deleteMany({ where: { jobGroup: { jobId: draft.id } } });
+    await db.jobGroup.deleteMany({ where: { jobId: draft.id } });
+    await db.job.deleteMany({ where: { id: draft.id } });
+  }
+});

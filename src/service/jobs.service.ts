@@ -141,6 +141,38 @@ export class JobsService {
     });
   }
 
+  async removeDraft(actor: User, jobId: string) {
+    parse(id, jobId);
+    try {
+      return await this.repository.transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "Job" WHERE id=${jobId}::uuid FOR UPDATE`;
+        const job = await tx.job.findUnique({
+          where: { id: jobId },
+          select: { ownerId: true, status: true },
+        });
+        requireThat(job, "Job not found", "missing");
+        requireThat(job.ownerId === actor.id, "Job owner required", "forbidden");
+        requireThat(job.status === "DRAFT", "Chỉ có thể xóa vị trí ở trạng thái Bản nháp.", "conflict");
+
+        const [applications, mappings] = await Promise.all([
+          tx.application.count({ where: { jobId } }),
+          tx.formMapping.count({ where: { jobGroup: { jobId } } }),
+        ]);
+        requireThat(!applications && !mappings, "Vị trí đang có hồ sơ hoặc liên kết biểu mẫu.", "conflict");
+
+        await tx.jobAssignment.deleteMany({ where: { jobGroup: { jobId } } });
+        await tx.jobGroup.deleteMany({ where: { jobId } });
+        await tx.job.delete({ where: { id: jobId } });
+        return { ok: true };
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2003") {
+        requireThat(false, "Vị trí đang có dữ liệu liên kết.", "conflict");
+      }
+      throw error;
+    }
+  }
+
   async transition(
     u: User,
 

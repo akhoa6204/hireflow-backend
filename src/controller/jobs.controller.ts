@@ -61,6 +61,12 @@ export class JobsController {
   }
 
   @Roles("HR_LEAD")
+  @Delete("jobs/:id")
+  removeDraft(@Actor() actor: User, @Param("id") jobId: string) {
+    return this.service.removeDraft(actor, jobId);
+  }
+
+  @Roles("HR_LEAD")
   @Post("jobs/:id/transition")
   async transition(
     @Actor()
