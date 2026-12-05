@@ -92,6 +92,12 @@ export class OrganizationController {
     return this.service.create(b);
   }
 
+  @Roles("ADMIN")
+  @Patch("groups/:id")
+  updateGroup(@Param("id") groupId: string, @Body() body: unknown) {
+    return this.service.updateGroup(groupId, body);
+  }
+
   @Roles("ADMIN", "HR_LEAD")
   @Put("groups/:id/members/:uid")
   async member(
