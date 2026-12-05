@@ -92,10 +92,20 @@ export class OrganizationController {
     return this.service.create(b);
   }
 
-  @Roles("ADMIN")
+  @Roles("HR_LEAD")
+  @Get("groups/:id/available-members")
+  availableMembers(@Actor() actor: User, @Param("id") groupId: string) {
+    return this.service.availableMembers(actor, groupId);
+  }
+
+  @Roles("ADMIN", "HR_LEAD")
   @Patch("groups/:id")
-  updateGroup(@Param("id") groupId: string, @Body() body: unknown) {
-    return this.service.updateGroup(groupId, body);
+  updateGroup(
+    @Actor() actor: User,
+    @Param("id") groupId: string,
+    @Body() body: unknown,
+  ) {
+    return this.service.updateGroup(actor, groupId, body);
   }
 
   @Roles("ADMIN", "HR_LEAD")
@@ -111,7 +121,7 @@ export class OrganizationController {
     return this.service.member(u, g, uid);
   }
 
-  @Roles("ADMIN", "HR_LEAD")
+  @Roles("ADMIN")
   @Post("users/invitations")
   async invite(
     @Actor()
