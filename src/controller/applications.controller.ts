@@ -77,6 +77,11 @@ export class ApplicationsController {
     return this.service.owner(u, a, b);
   }
 
+  @Post("applications/:id/notes")
+  addNote(@Actor() actor: User, @Param("id") applicationId: string, @Body() body: unknown) {
+    return this.service.addNote(actor, applicationId, body);
+  }
+
   @Post("applications/:id/transition")
   async transition(
     @Actor()

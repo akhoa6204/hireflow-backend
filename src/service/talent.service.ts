@@ -2,11 +2,36 @@ import { Prisma, User } from "@prisma/client";
 import { requireThat, appAccess, assigned, id, page, parse, text } from "../common/core";
 import { z } from "zod";
 import { Injectable } from "@nestjs/common";
+import { addVietnamCalendarMonths } from "../common/retention";
 import { TalentRepository } from "../repo/talent.repository";
 
 @Injectable()
 export class TalentService {
   constructor(private readonly repository: TalentRepository) {}
+
+  async add(actor: User, applicationId: string, body: unknown) {
+    parse(id, applicationId);
+    const { consentEvidence } = parse(z.object({ consentEvidence: text.max(2000).optional() }), body);
+    return this.repository.transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Application" WHERE id=${applicationId}::uuid FOR UPDATE`;
+      const application = await appAccess(tx, actor, applicationId, true);
+      requireThat(application.status === "REJECTED", "Chỉ có thể lưu hồ sơ đã từ chối.", "conflict");
+
+      const now = new Date();
+      const existing = await tx.talentEntry.findUnique({ where: { applicationId } });
+      if (existing && !existing.revokedAt && existing.expiresAt > now) {
+        return { id: existing.id, expiresAt: existing.expiresAt };
+      }
+
+      const expiresAt = addVietnamCalendarMonths(now, 2);
+      return tx.talentEntry.upsert({
+        where: { applicationId },
+        create: { applicationId, consentEvidence: consentEvidence ?? "", expiresAt },
+        update: { consentEvidence: consentEvidence ?? "", expiresAt, revokedAt: null },
+        select: { id: true, expiresAt: true },
+      });
+    });
+  }
 
   async list(
     u: User,
@@ -28,15 +53,15 @@ export class TalentService {
     const targetSkills = Array.isArray(target?.job.skills) ? target.job.skills.filter((skill): skill is string => typeof skill === "string") : [];
     const requestedSkills = skills?.split(",").map(skill => skill.trim()).filter(Boolean) ?? [];
     const now = new Date();
+    const skillMatches = requestedSkills.length || targetSkills.length
+      ? await this.repository.findTalentApplicationIdsBySkills(u.groupId, requestedSkills, targetSkills, now)
+      : undefined;
     const where: Prisma.TalentEntryWhereInput = {
       revokedAt: null, expiresAt: { gt: now, ...(expiringSoon === "true" ? { lte: new Date(now.valueOf() + 7 * 86_400_000) } : {}) },
       application: {
         jobGroup: { groupId: u.groupId }, status: "REJECTED", ...(jobId ? { jobId: { not: jobId } } : {}),
         ...((level || target?.job.level) ? { level: { equals: level || target!.job.level, mode: "insensitive" } } : {}),
-        AND: [
-          ...(requestedSkills.length ? [{ skills: { array_contains: requestedSkills } }] : []),
-          ...(targetSkills.length ? [{ OR: targetSkills.map(skill => ({ skills: { array_contains: [skill] } })) }] : []),
-        ],
+        ...(skillMatches ? { id: { in: skillMatches } } : {}),
       },
     };
     const rows = this.repository.talentEntry.findMany({
@@ -118,14 +143,19 @@ export class TalentService {
 
     tid: string,
   ) {
-    const t = await this.repository.talentEntry.findUniqueOrThrow({
-      where: { id: tid },
-    });
-    await appAccess(this.repository, u, t.applicationId, true);
-    return this.repository.talentEntry.update({
-      where: { id: tid },
+    parse(id, tid);
+    requireThat(u.groupId, "Group required", "forbidden");
+    const result = await this.repository.talentEntry.updateMany({
+      where: {
+        id: tid,
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
+        application: { status: "REJECTED", jobGroup: { groupId: u.groupId } },
+      },
       data: { revokedAt: new Date() },
     });
+    requireThat(result.count > 0, "Hồ sơ không còn trong danh sách tiềm năng của nhóm.", "missing");
+    return { id: tid };
   }
 
   async report(u: User, query: unknown) {

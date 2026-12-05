@@ -184,6 +184,11 @@ export class ApplicationsService {
       phone: z.string().trim().max(40).optional(),
       source: z.enum(["ZALO", "FACEBOOK", "MANUAL"]),
       note: z.string().trim().max(2000).optional(),
+      skills: z.string().max(10_099)
+        .transform((value) => value.split(",").map((skill) => skill.trim()).filter(Boolean))
+        .pipe(z.array(text.max(100)).max(100))
+        .optional(),
+      level: z.string().trim().max(100).optional(),
     }), body);
     const allocation = await assigned(this.repository, u, input.jobGroupId);
     requireThat(allocation.job.status === "OPEN", "Vị trí tuyển dụng đã đóng.", "conflict");
@@ -224,6 +229,8 @@ export class ApplicationsService {
             jobGroupId: group.id,
             ownerId: u.id,
             status: "SCREENING",
+            skills: input.skills,
+            level: input.level || undefined,
             histories: {
               create: { to: "SCREENING", actorId: u.id, reason: "Tạo hồ sơ ứng tuyển thủ công" },
             },
@@ -318,6 +325,7 @@ export class ApplicationsService {
       include: {
         candidate: true,
         job: true,
+        talent: { select: { id: true, expiresAt: true, revokedAt: true } },
         documents: {
           select: {
             id: true,
@@ -401,7 +409,7 @@ export class ApplicationsService {
     const { phone, ...profile } = parse(
       z.object({
         skills: z.array(text.max(100)).max(100).optional(),
-        level: text.max(100).optional(),
+        level: text.max(100).nullable().optional(),
         phone: z.string().trim().max(50).optional(),
       }),
       b,
@@ -454,6 +462,25 @@ export class ApplicationsService {
     );
   }
 
+  async addNote(actor: User, applicationId: string, body: unknown) {
+    const { note } = parse(z.object({ note: text.max(2000) }), body);
+    await appAccess(this.repository, actor, applicationId, true);
+    return this.repository.transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Application" WHERE id=${applicationId}::uuid FOR UPDATE`;
+      const application = await tx.application.findUniqueOrThrow({ where: { id: applicationId } });
+      requireThat(actor.role === "HR_LEAD" || application.ownerId === actor.id, "Owner required", "forbidden");
+      return tx.statusHistory.create({
+        data: {
+          applicationId,
+          actorId: actor.id,
+          from: application.status,
+          to: application.status,
+          reason: note,
+        },
+      });
+    });
+  }
+
   async transition(
     u: User,
 
@@ -484,13 +511,13 @@ export class ApplicationsService {
         "conflict",
       );
       requireThat(
-        !["OFFER", "REJECTED"].includes(v.to),
+        v.to !== "OFFER",
         "Use decision proposal",
       );
       if (v.to === "HIRED") {
         requireThat(
-          u.role === "HR_LEAD" && v.reason,
-          "Lead and offer acceptance evidence required",
+          u.role === "HR_LEAD",
+          "Chỉ trưởng nhóm tuyển dụng có thể chuyển hồ sơ sang Đã tuyển.",
           "forbidden",
         );
         requireThat(
@@ -508,7 +535,6 @@ export class ApplicationsService {
           })) > 0,
           "Complete interview first",
         );
-      if (v.to === "WITHDRAWN") requireThat(v.reason, "Reason required");
       return t.application.update({
         where: { id: a },
         data: {
@@ -536,9 +562,8 @@ export class ApplicationsService {
     const x = await appAccess(this.repository, u, a, true);
     const v = parse(
       z.object({
-        proposedStatus: z.enum(["OFFER", "REJECTED"]),
-        reason: text,
-        potential: z.boolean().optional(),
+        proposedStatus: z.literal("OFFER"),
+        reason: text.optional().transform((note) => note ?? ""),
       }),
       b,
     );
