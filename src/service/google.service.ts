@@ -18,7 +18,7 @@ const scopes = [
   "https://www.googleapis.com/auth/forms.body.readonly",
   "https://www.googleapis.com/auth/forms.responses.readonly",
   "https://www.googleapis.com/auth/drive.readonly",
-  "https://www.googleapis.com/auth/calendar.events",
+  "https://www.googleapis.com/auth/calendar.events.owned",
 ];
 
 function oauthIdentity(values: ConfigValues) {
@@ -40,21 +40,24 @@ export class GoogleService {
     return new google.auth.OAuth2(String(values.GOOGLE_CLIENT_ID), String(values.GOOGLE_CLIENT_SECRET), String(values.GOOGLE_REDIRECT_URI));
   }
   async auth(a: GoogleAccount) {
-    const active = await this.repository.user.findUnique({
-      where: { id: a.userId },
+    // A background job may have loaded its account before it was disconnected.
+    const current = await this.repository.googleAccount.findUnique({
+      where: { id: a.id },
+      include: { user: { select: { status: true } } },
     });
     requireThat(
-      active?.status === "ACTIVE" &&
-        a.status === "CONNECTED" &&
-        a.refreshTokenEnc,
+      current?.user.status === "ACTIVE" &&
+        current.status === "CONNECTED" &&
+        current.refreshTokenEnc &&
+        current.refreshTokenEnc === a.refreshTokenEnc,
       "Google connection unavailable",
       "conflict",
     );
     const c = this.client(await this.settings());
     c.setCredentials({
-      access_token: a.accessTokenEnc ? decrypt(a.accessTokenEnc) : undefined,
-      refresh_token: decrypt(a.refreshTokenEnc),
-      expiry_date: a.expiresAt?.getTime(),
+      access_token: current.accessTokenEnc ? decrypt(current.accessTokenEnc) : undefined,
+      refresh_token: decrypt(current.refreshTokenEnc),
+      expiry_date: current.expiresAt?.getTime(),
     });
     return c;
   }
@@ -132,6 +135,7 @@ export class GoogleServiceHttp {
     return {
       url: client.generateAuthUrl({
         access_type: "offline",
+        include_granted_scopes: false,
         prompt: "consent",
         code_challenge: challenge,
         code_challenge_method: "S256" as NonNullable<
@@ -225,22 +229,33 @@ export class GoogleServiceHttp {
   }
 
   async disconnect(u: User) {
-    const a = await this.g.own(u);
-    await this.repository.googleAccount.update({
-      where: { id: a.id },
-      data: { status: "DISCONNECTED" },
+    const account = await this.repository.googleAccount.findUnique({
+      where: { userId: u.id },
     });
-    let revoked = false;
+    if (!account) return { revoked: true };
+
+    const { id, accessTokenEnc, refreshTokenEnc } = account;
+    const credentials = { id, accessTokenEnc, refreshTokenEnc };
+    const disconnected = await this.repository.googleAccount.updateMany({
+      where: credentials,
+      data: {
+        status: "DISCONNECTED",
+        accessTokenEnc: null,
+        refreshTokenEnc: null,
+        expiresAt: null,
+        scopes: [],
+      },
+    });
+    requireThat(disconnected.count, "Google connection changed. Try again.", "conflict");
+
+    const tokenEnc = refreshTokenEnc ?? accessTokenEnc;
+    if (!tokenEnc) return { revoked: false };
     try {
-      if (a.refreshTokenEnc)
-        await this.g.client(await this.g.settings()).revokeToken(decrypt(a.refreshTokenEnc));
-      revoked = true;
-    } catch {}
-    if (revoked)
-      await this.repository.googleAccount.update({
-        where: { id: a.id },
-        data: { accessTokenEnc: null, refreshTokenEnc: null },
-      });
-    return { revoked };
+      const client = this.g.client(await this.g.settings());
+      await client.revokeToken(decrypt(tokenEnc));
+      return { revoked: true };
+    } catch {
+      return { revoked: false };
+    }
   }
 }
