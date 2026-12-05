@@ -17,7 +17,10 @@ import { GoogleModule } from "./module/google";
 import { CommunicationModule } from "./module/communication";
 import { InterviewsModule } from "./module/interviews";
 import { TalentModule } from "./module/talent";
-import { demoDocumentEnabled, localSampleDocumentsEnabled } from "./common/demo-document";
+import {
+  demoDocumentEnabled,
+  localSampleDocumentsEnabled,
+} from "./common/demo-document";
 @Controller()
 class HealthController {
   @Public()
@@ -52,6 +55,10 @@ export function configureApp(app: INestApplication) {
   app.enableCors({ origin: process.env.APP_ORIGIN, credentials: true });
   app.use(rateLimit({ windowMs: 60000, limit: 180 }));
   app.use("/api/v1/auth/login", rateLimit({ windowMs: 60000, limit: 15 }));
+  app.use(
+    "/api/v1/auth/password-reset",
+    rateLimit({ windowMs: 60000, limit: 15 }),
+  );
   app.use("/api/v1/auth/refresh", rateLimit({ windowMs: 60000, limit: 60 }));
   app.use("/api/v1/public", rateLimit({ windowMs: 60000, limit: 30 }));
   if (process.env.NODE_ENV !== "production") {
@@ -74,6 +81,11 @@ async function bootstrap() {
   });
   configureApp(app);
   app.enableShutdownHooks();
-  await app.listen(Number(process.env.PORT || 3000), (demoDocumentEnabled() || localSampleDocumentsEnabled()) ? "localhost" : (process.env.HOST || "0.0.0.0"));
+  await app.listen(
+    Number(process.env.PORT || 3000),
+    demoDocumentEnabled() || localSampleDocumentsEnabled()
+      ? "localhost"
+      : process.env.HOST || "0.0.0.0",
+  );
 }
 if (require.main === module) void bootstrap();

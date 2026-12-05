@@ -88,13 +88,40 @@ export class AuthService {
     const u = await this.repository.user.findUnique({
       where: { email: v.email },
     });
+    if (!u || u.status !== "ACTIVE") {
+      throw new UnauthorizedException("Invalid credentials");
+    }
     if (
-      !u ||
-      u.status !== "ACTIVE" ||
+      u.temporaryPasswordHash &&
+      u.temporaryPasswordExpiresAt &&
+      u.temporaryPasswordExpiresAt > new Date() &&
+      (await bcrypt.compare(v.password, u.temporaryPasswordHash))
+    ) {
+      const raw = token();
+      const now = new Date();
+      const consumed = await this.repository.user.updateMany({
+        where: {
+          id: u.id,
+          status: "ACTIVE",
+          temporaryPasswordHash: u.temporaryPasswordHash,
+          temporaryPasswordExpiresAt: { gt: now },
+        },
+        data: {
+          temporaryPasswordExpiresAt: null,
+          passwordResetTokenHash: hash(raw),
+          passwordResetTokenExpiresAt: new Date(now.getTime() + 10 * 60_000),
+        },
+      });
+      if (!consumed.count)
+        throw new UnauthorizedException("Invalid credentials");
+      return { passwordResetToken: raw };
+    }
+    if (
       !u.passwordHash ||
       !(await bcrypt.compare(v.password, u.passwordHash))
-    )
+    ) {
       throw new UnauthorizedException("Invalid credentials");
+    }
     const issued = await this.repository.transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "User" WHERE id=${u.id}::uuid FOR UPDATE`;
       const current = await tx.user.findUnique({
@@ -108,6 +135,73 @@ export class AuthService {
         throw new UnauthorizedException("Invalid credentials");
       }
       return this.createSession(tx, u.id);
+    });
+    return this.issue(issued, res);
+  }
+
+  async finishPasswordReset(body: unknown, req: any, res: any) {
+    this.origin(req);
+    const input = parse(
+      z.object({
+        email,
+        token: z.string().regex(/^[a-f0-9]{64}$/),
+        password,
+      }),
+      body,
+    );
+    const tokenHash = hash(input.token);
+    const user = await this.repository.user.findUnique({
+      where: { email: input.email },
+      select: {
+        id: true,
+        status: true,
+        temporaryPasswordHash: true,
+        passwordResetTokenHash: true,
+        passwordResetTokenExpiresAt: true,
+      },
+    });
+    if (
+      user?.status !== "ACTIVE" ||
+      user.passwordResetTokenHash !== tokenHash ||
+      !user.passwordResetTokenExpiresAt ||
+      user.passwordResetTokenExpiresAt <= new Date()
+    ) {
+      throw new UnauthorizedException(
+        "Yêu cầu đặt mật khẩu đã hết hạn hoặc đã được sử dụng.",
+      );
+    }
+    requireThat(
+      !user.temporaryPasswordHash ||
+        !(await bcrypt.compare(input.password, user.temporaryPasswordHash)),
+      "Mật khẩu mới phải khác mật khẩu tạm.",
+    );
+    const passwordHash = await bcrypt.hash(input.password, 12);
+    const issued = await this.repository.transaction(async (tx) => {
+      const now = new Date();
+      const updated = await tx.user.updateMany({
+        where: {
+          id: user.id,
+          status: "ACTIVE",
+          passwordResetTokenHash: tokenHash,
+          passwordResetTokenExpiresAt: { gt: now },
+        },
+        data: {
+          passwordHash,
+          temporaryPasswordHash: null,
+          temporaryPasswordExpiresAt: null,
+          passwordResetTokenHash: null,
+          passwordResetTokenExpiresAt: null,
+        },
+      });
+      if (!updated.count)
+        throw new UnauthorizedException(
+          "Yêu cầu đặt mật khẩu đã hết hạn hoặc đã được sử dụng.",
+        );
+      await tx.session.updateMany({
+        where: { userId: user.id, revokedAt: null },
+        data: { revokedAt: now },
+      });
+      return this.createSession(tx, user.id);
     });
     return this.issue(issued, res);
   }
@@ -225,7 +319,13 @@ export class AuthService {
           status: "ACTIVE",
           passwordHash: actor.passwordHash,
         },
-        data: { passwordHash },
+        data: {
+          passwordHash,
+          temporaryPasswordHash: null,
+          temporaryPasswordExpiresAt: null,
+          passwordResetTokenHash: null,
+          passwordResetTokenExpiresAt: null,
+        },
       });
       requireThat(
         updated.count === 1,

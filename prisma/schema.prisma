@@ -114,6 +114,10 @@ model User {
  email String @unique
  fullName String
  passwordHash String?
+ temporaryPasswordHash String?
+ temporaryPasswordExpiresAt DateTime?
+ passwordResetTokenHash String?
+ passwordResetTokenExpiresAt DateTime?
  role Role
  status UserStatus @default(INVITED)
  groupId String? @db.Uuid
