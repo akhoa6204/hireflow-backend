@@ -1,3 +1,5 @@
+import bcrypt from "bcryptjs";
+import { randomBytes } from "node:crypto";
 import { Prisma, User } from "@prisma/client";
 import { z } from "zod";
 import { smtpTransport } from "./integration-check.service";
@@ -397,6 +399,75 @@ export class OrganizationService {
     return { user: m, delivery: "SENT" };
   }
 
+  async resetPassword(actor: User, userId: string) {
+    requireThat(actor.role === "ADMIN", "Forbidden", "forbidden");
+    parse(id, userId);
+    requireThat(
+      !demoDocumentEnabled(),
+      "Live SMTP is disabled in fixture databases",
+      "conflict",
+    );
+    const smtp = (await this.config?.snapshot()) ?? inheritedConfig();
+    requireThat(
+      smtp.SMTP_ENABLED && smtp.SMTP_HOST && smtp.SMTP_FROM,
+      "SMTP not configured",
+    );
+
+    const temporaryPassword = randomBytes(18).toString("base64url");
+    const temporaryPasswordHash = await bcrypt.hash(temporaryPassword, 12);
+    const recipient = await this.repository.transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "User" WHERE id=${userId}::uuid FOR UPDATE`;
+      const user = await tx.user.findUnique({
+        where: { id: userId },
+        select: safeUser,
+      });
+      requireThat(
+        user && user.status === "ACTIVE" && user.role !== "ADMIN",
+        "Chỉ có thể đặt lại mật khẩu cho nhân viên đang hoạt động.",
+        "conflict",
+      );
+      await tx.user.update({
+        where: { id: userId },
+        data: {
+          temporaryPasswordHash,
+          temporaryPasswordExpiresAt: new Date(Date.now() + 30 * 60_000),
+          passwordResetTokenHash: null,
+          passwordResetTokenExpiresAt: null,
+        },
+      });
+      return user.email;
+    });
+
+    const transport = smtpTransport(smtp);
+    try {
+      await transport.sendMail({
+        from: String(smtp.SMTP_FROM),
+        to: recipient,
+        subject: "Mật khẩu tạm HireFlow",
+        text: `Đăng nhập vào HireFlow tại ${process.env.APP_ORIGIN}/login bằng mật khẩu tạm sau: ${temporaryPassword}
+
+Mật khẩu có hiệu lực 30 phút và chỉ dùng một lần. Sau khi đăng nhập, bạn sẽ được yêu cầu tạo mật khẩu mới.`,
+      });
+    } catch {
+      await this.repository.user.updateMany({
+        where: {
+          id: userId,
+          temporaryPasswordHash,
+          temporaryPasswordExpiresAt: { not: null },
+        },
+        data: { temporaryPasswordHash: null, temporaryPasswordExpiresAt: null },
+      });
+      requireThat(
+        false,
+        "Chưa gửi được mật khẩu tạm. Kiểm tra cấu hình SMTP.",
+        "conflict",
+      );
+    } finally {
+      transport.close();
+    }
+    return { ok: true };
+  }
+
   async deactivate(
     u: User,
 
@@ -443,7 +514,13 @@ export class OrganizationService {
         });
         return t.user.update({
           where: { id: uid },
-          data: { status: "DEACTIVATED" },
+          data: {
+            status: "DEACTIVATED",
+            temporaryPasswordHash: null,
+            temporaryPasswordExpiresAt: null,
+            passwordResetTokenHash: null,
+            passwordResetTokenExpiresAt: null,
+          },
           select: safeUser,
         });
       },

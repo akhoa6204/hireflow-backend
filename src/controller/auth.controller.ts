@@ -21,6 +21,16 @@ export class AuthController {
   }
 
   @Public()
+  @Post("auth/password-reset")
+  finishPasswordReset(
+    @Body() body: unknown,
+    @Req() req: any,
+    @Res({ passthrough: true }) res: any,
+  ) {
+    return this.service.finishPasswordReset(body, req, res);
+  }
+
+  @Public()
   @Post("auth/refresh")
   async refresh(
     @Req()

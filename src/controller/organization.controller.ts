@@ -48,6 +48,12 @@ export class OrganizationController {
   }
 
   @Roles("ADMIN")
+  @Post("users/:id/password-reset")
+  resetPassword(@Actor() actor: User, @Param("id") userId: string) {
+    return this.service.resetPassword(actor, userId);
+  }
+
+  @Roles("ADMIN")
   @Patch("users/:id")
   updateUser(
     @Actor() actor: User,
