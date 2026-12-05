@@ -20,6 +20,16 @@ import { Injectable } from "@nestjs/common";
 import { OrganizationRepository } from "../repo/organization.repository";
 import { demoDocumentEnabled } from "../common/demo-document";
 
+const groupFields = z.object({
+  name: text.max(120),
+  description: z
+    .string()
+    .trim()
+    .max(240)
+    .transform((value) => value || null)
+    .optional(),
+});
+
 @Injectable()
 export class OrganizationService {
   constructor(
@@ -36,7 +46,9 @@ export class OrganizationService {
     return this.repository.user.findMany({
       where:
         u.role === "ADMIN"
-          ? {}
+          ? q.unassigned === "true"
+            ? { groupId: null, role: { not: "ADMIN" } }
+            : {}
           : { groupId: u.groupId || "00000000-0000-0000-0000-000000000000" },
       select: safeUser,
       skip: (p.page - 1) * p.limit,
@@ -83,6 +95,7 @@ export class OrganizationService {
       select: {
         id: true,
         name: true,
+        description: true,
         users: { select: safeUser, orderBy: { fullName: "asc" } },
       },
     });
@@ -90,10 +103,49 @@ export class OrganizationService {
     return group;
   }
 
-  create(b: any) {
-    return this.repository.group.create({
-      data: parse(z.object({ name: text.max(120) }), b),
-    });
+  create(body: unknown) {
+    const { memberIds, ...fields } = parse(
+      groupFields.extend({ memberIds: z.array(id).optional() }),
+      body,
+    );
+    return this.repository.transaction(
+      async (tx) => {
+        const group = await tx.group.create({ data: fields });
+        for (const userId of new Set(memberIds)) {
+          await this.assignMember(tx, group.id, userId, true);
+        }
+        return group;
+      },
+      { isolationLevel: "Serializable" },
+    );
+  }
+
+  updateGroup(groupId: string, body: unknown) {
+    parse(id, groupId);
+    const { memberIds, removeMemberIds, ...fields } = parse(
+      groupFields.partial().extend({
+        memberIds: z.array(id).optional(),
+        removeMemberIds: z.array(id).optional(),
+      }),
+      body,
+    );
+    return this.repository.transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "Group" WHERE id=${groupId}::uuid FOR UPDATE`;
+        const group = await tx.group.update({
+          where: { id: groupId },
+          data: fields,
+        });
+        for (const userId of new Set(removeMemberIds)) {
+          await this.detachMember(tx, groupId, userId, true);
+        }
+        for (const userId of new Set(memberIds)) {
+          await this.assignMember(tx, group.id, userId, true);
+        }
+        return group;
+      },
+      { isolationLevel: "Serializable" },
+    );
   }
 
   async updateUser(actor: User, userId: string, body: unknown) {
@@ -140,53 +192,62 @@ export class OrganizationService {
     return this.repository.transaction(
       async (tx) => {
         await tx.$queryRaw`SELECT id FROM "Group" WHERE id=${groupId}::uuid FOR UPDATE`;
-        const member = await tx.user.findFirst({
-          where: { id: userId, groupId },
-          select: { role: true },
-        });
-        requireThat(member, "Member not found", "missing");
-        requireThat(
-          actor.role === "ADMIN" || member.role === "RECRUITER",
-          "Only recruiters",
-          "forbidden",
-        );
-        const [forms, applications, jobs, interviews] = await Promise.all([
-          tx.formMapping.count({
-            where: {
-              jobGroup: { groupId },
-              form: { status: "CONNECTED", googleAccount: { userId } },
-            },
-          }),
-          tx.application.count({
-            where: {
-              ownerId: userId,
-              jobGroup: { groupId },
-              status: { notIn: ["HIRED", "REJECTED", "WITHDRAWN"] },
-            },
-          }),
-          tx.job.count({
-            where: { ownerId: userId, status: { not: "CLOSED" } },
-          }),
-          tx.interview.count({
-            where: {
-              organizerId: userId,
-              status: { in: ["PENDING", "SCHEDULED"] },
-            },
-          }),
-        ]);
-        requireThat(
-          !forms && !applications && !jobs && !interviews,
-          "Handover required",
-          "conflict",
-        );
-        await tx.user.update({
-          where: { id: userId },
-          data: { groupId: null },
-        });
+        await this.detachMember(tx, groupId, userId, actor.role === "ADMIN");
         return { ok: true };
       },
       { isolationLevel: "Serializable" },
     );
+  }
+
+  private async detachMember(
+    tx: Prisma.TransactionClient,
+    groupId: string,
+    userId: string,
+    canRemoveLead: boolean,
+  ) {
+    const member = await tx.user.findFirst({
+      where: { id: userId, groupId },
+      select: { role: true },
+    });
+    requireThat(member, "Member not found", "missing");
+    requireThat(
+      canRemoveLead || member.role === "RECRUITER",
+      "Only recruiters",
+      "forbidden",
+    );
+    const [forms, applications, jobs, interviews] = await Promise.all([
+      tx.formMapping.count({
+        where: {
+          jobGroup: { groupId },
+          form: { status: "CONNECTED", googleAccount: { userId } },
+        },
+      }),
+      tx.application.count({
+        where: {
+          ownerId: userId,
+          jobGroup: { groupId },
+          status: { notIn: ["HIRED", "REJECTED", "WITHDRAWN"] },
+        },
+      }),
+      tx.job.count({
+        where: { ownerId: userId, status: { not: "CLOSED" } },
+      }),
+      tx.interview.count({
+        where: {
+          organizerId: userId,
+          status: { in: ["PENDING", "SCHEDULED"] },
+        },
+      }),
+    ]);
+    requireThat(
+      !forms && !applications && !jobs && !interviews,
+      "Cần bàn giao công việc trước khi gỡ thành viên khỏi nhóm.",
+      "conflict",
+    );
+    await tx.user.update({
+      where: { id: userId },
+      data: { groupId: null },
+    });
   }
 
   async handover(actor: User, userId: string, body: unknown) {
@@ -284,38 +345,48 @@ export class OrganizationService {
     return this.repository.transaction(
       async (t) => {
         await t.$queryRaw`SELECT id FROM "Group" WHERE id=${g}::uuid FOR UPDATE`;
-        const m = await t.user.findUnique({ where: { id: uid } });
-        requireThat(
-          m && m.role !== "ADMIN" && (!m.groupId || m.groupId === g),
-          "Already in another group or invalid user",
-          "conflict",
-        );
-        requireThat(
-          u.role === "ADMIN" || m.role === "RECRUITER",
-          "Only recruiters",
-          "forbidden",
-        );
-        if (m.role === "HR_LEAD")
-          requireThat(
-            !(await t.user.findFirst({
-              where: {
-                groupId: g,
-                role: "HR_LEAD",
-                id: { not: uid },
-                status: { not: "DEACTIVATED" },
-              },
-            })),
-            "Group already has lead",
-            "conflict",
-          );
-        return t.user.update({
-          where: { id: uid },
-          data: { groupId: g },
-          select: safeUser,
-        });
+        return this.assignMember(t, g, uid, u.role === "ADMIN");
       },
       { isolationLevel: "Serializable" },
     );
+  }
+
+  private async assignMember(
+    tx: Prisma.TransactionClient,
+    groupId: string,
+    userId: string,
+    canAssignLead: boolean,
+  ) {
+    const member = await tx.user.findUnique({ where: { id: userId } });
+    requireThat(
+      member &&
+        member.role !== "ADMIN" &&
+        (!member.groupId || member.groupId === groupId),
+      "Tài khoản không hợp lệ hoặc đã thuộc nhóm khác.",
+      "conflict",
+    );
+    requireThat(
+      canAssignLead || member.role === "RECRUITER",
+      "Only recruiters",
+      "forbidden",
+    );
+    if (member.role === "HR_LEAD") {
+      const existingLead = await tx.user.findFirst({
+        where: {
+          groupId,
+          role: "HR_LEAD",
+          id: { not: userId },
+          status: { not: "DEACTIVATED" },
+        },
+      });
+      requireThat(!existingLead, "Nhóm đã có trưởng nhóm.", "conflict");
+    }
+
+    return tx.user.update({
+      where: { id: userId },
+      data: { groupId },
+      select: safeUser,
+    });
   }
 
   async invite(
@@ -332,7 +403,7 @@ export class OrganizationService {
       z.object({
         email,
         fullName: text.max(120),
-        role: z.enum(["ADMIN", "HR_LEAD", "RECRUITER"]),
+        role: z.enum(["HR_LEAD", "RECRUITER"]),
         groupId: id.optional(),
       }),
       b,
@@ -342,10 +413,6 @@ export class OrganizationService {
         (v.role === "RECRUITER" && u.groupId && v.groupId === u.groupId),
       "Forbidden invitation",
       "forbidden",
-    );
-    requireThat(
-      v.role !== "ADMIN" || !v.groupId,
-      "Admin cannot belong to group",
     );
     const smtp = (await this.config?.snapshot()) ?? inheritedConfig();
     requireThat(

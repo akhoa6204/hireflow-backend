@@ -105,6 +105,7 @@ enum OperationStatus {
 model Group {
  id String @id @default(uuid()) @db.Uuid
  name String @unique
+ description String? @db.VarChar(240)
  users User[]
  jobGroups JobGroup[]
  templates Template[]
