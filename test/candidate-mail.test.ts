@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
+import { inheritedConfig, registry } from "../src/common/system-config-registry";
 import { brandedCandidateMail, candidateInterviewSchedule } from "../src/common/candidate-mail";
 
 test("interview email embeds the logo and uses the scheduled start, end and Meet link", async () => {
@@ -27,4 +28,24 @@ test("interview email embeds the logo and uses the scheduled start, end and Meet
   assert.match(mime, /A &lt; B/);
   assert.ok(mime.indexOf("A &lt; B") < mime.indexOf('src=3D"cid:hireflow-logo@branding"'));
   assert.doesNotMatch(mime, /<h1\b/);
+});
+
+test("candidate email embeds the configured PNG and can restore the default logo", async () => {
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9zQAAAAASUVORK5CYII=";
+  assert.ok(registry.COMPANY_EMAIL_LOGO.schema.safeParse(png).success);
+  assert.ok(registry.COMPANY_EMAIL_LOGO.schema.safeParse("").success);
+  assert.equal(registry.COMPANY_EMAIL_LOGO.schema.safeParse("https://example.test/logo.png").success, false);
+
+  const message = { to: "candidate@example.test", from: "hr@example.test", subject: "Test", body: "Test" };
+  const custom = await brandedCandidateMail(message, {
+    ...inheritedConfig(), COMPANY_EMAIL_LOGO: png,
+  });
+  const mime = Buffer.from(custom, "base64url").toString();
+  assert.match(mime, /Content-ID: <hireflow-logo@branding>/);
+  assert.ok(mime.replace(/\r?\n/g, "").includes(png));
+
+  const restored = await brandedCandidateMail(message, {
+    ...inheritedConfig(), COMPANY_EMAIL_LOGO: "",
+  });
+  assert.equal(Buffer.from(restored, "base64url").toString().replace(/\r?\n/g, "").includes(png), false);
 });

@@ -1,4 +1,5 @@
 import { ConfigValues, inheritedConfig } from "./system-config-registry";
+import { decodeEmailLogo } from "./email-logo";
 import { join } from "node:path";
 import nodemailer from "nodemailer";
 
@@ -78,6 +79,7 @@ export async function brandedCandidateMail(
 ) {
   const company = hiringCompanyName(values);
   const logoId = "hireflow-logo@branding";
+  const customLogo = decodeEmailLogo(String(values.COMPANY_EMAIL_LOGO));
   const address = String(values.COMPANY_ADDRESS).trim();
   const phone = String(values.COMPANY_PHONE).trim();
   const website = String(values.COMPANY_WEBSITE).trim();
@@ -126,7 +128,7 @@ export async function brandedCandidateMail(
     html: `<!doctype html><html lang="vi"><body style="margin:0;color:#202124;font:14px/1.55 Arial,sans-serif">
       <div style="overflow-wrap:anywhere">${bodyHtml}${calendarHtml}</div>
       <table role="presentation" cellspacing="0" cellpadding="0" style="margin-top:18px;font:13px/1.5 Arial,sans-serif"><tr>
-        <td style="padding-right:12px;vertical-align:top"><img src="cid:${logoId}" width="44" height="44" alt="" style="display:block"></td>
+        <td style="padding-right:12px;vertical-align:top"><img src="cid:${logoId}" width="${customLogo?.width ?? 44}" height="${customLogo?.height ?? 44}" alt="" style="display:block"></td>
         <td style="padding-left:12px;border-left:2px solid #0f766e;vertical-align:top">
           <strong style="color:#102536">${escapeHtml(company)}</strong>
           ${signatureLines.map((line) => `<br>${line === message.from ? `<a href="mailto:${escapeHtml(message.from)}" style="color:#1155cc">${escapeHtml(line)}</a>` : paragraphHtml(line)}`).join("")}
@@ -138,7 +140,9 @@ export async function brandedCandidateMail(
     attachments: [
       {
         filename: "hireflow-logo.png",
-        path: join(__dirname, "../assets/hireflow-mail-logo.png"),
+        ...(customLogo
+          ? { content: customLogo.content }
+          : { path: join(__dirname, "../assets/hireflow-mail-logo.png") }),
         cid: logoId,
         contentType: "image/png",
         contentDisposition: "inline",

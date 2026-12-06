@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { decodeEmailLogo, emailLogoMaxLength } from "./email-logo";
 
 export const categories = [
   "google",
@@ -100,6 +101,11 @@ export const registry = {
   COMPANY_ADDRESS: field("company", "Địa chỉ", plain),
   COMPANY_PHONE: field("company", "Điện thoại", plain),
   COMPANY_WEBSITE: field("company", "Website", web),
+  COMPANY_EMAIL_LOGO: field(
+    "company",
+    "Logo chữ ký email ứng viên",
+    z.string().max(emailLogoMaxLength).refine((value) => !value || !!decodeEmailLogo(value)),
+  ),
   GOOGLE_ENABLED: field(
     "system",
     "Bật Google OAuth và tích hợp Google",
