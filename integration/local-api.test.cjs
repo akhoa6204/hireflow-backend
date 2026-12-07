@@ -1,7 +1,7 @@
 const { before, after, test } = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash, randomBytes, randomUUID } = require("node:crypto");
-const { PrismaClient } = require("@prisma/client");
+const { Prisma, PrismaClient } = require("@prisma/client");
 const { Test } = require("@nestjs/testing");
 const request = require("supertest");
 const bcrypt = require("bcryptjs");
