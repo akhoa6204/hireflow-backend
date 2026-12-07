@@ -53,7 +53,7 @@ export class JobsController {
     return this.service.availableGroups(actor, jobId);
   }
 
-  @Roles("HR_LEAD")
+  @Roles("ADMIN", "HR_LEAD")
   @Post("jobs")
   create(
     @Actor()
@@ -64,13 +64,13 @@ export class JobsController {
     return this.service.create(u, b);
   }
 
-  @Roles("HR_LEAD")
+  @Roles("ADMIN", "HR_LEAD")
   @Delete("jobs/:id")
   removeDraft(@Actor() actor: User, @Param("id") jobId: string) {
     return this.service.removeDraft(actor, jobId);
   }
 
-  @Roles("HR_LEAD")
+  @Roles("ADMIN", "HR_LEAD")
   @Post("jobs/:id/transition")
   async transition(
     @Actor()
@@ -83,7 +83,7 @@ export class JobsController {
     return this.service.transition(u, jid, b);
   }
 
-  @Roles("HR_LEAD")
+  @Roles("ADMIN", "HR_LEAD")
   @Patch("jobs/:id")
   async update(
     @Actor()
@@ -96,7 +96,7 @@ export class JobsController {
     return this.service.update(u, jid, b);
   }
 
-  @Roles("HR_LEAD")
+  @Roles("ADMIN", "HR_LEAD")
   @Post("jobs/:id/duplicate")
   async duplicate(
     @Actor()

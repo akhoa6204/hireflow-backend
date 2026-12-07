@@ -55,22 +55,25 @@ export class SourcesController {
     return this.service.connect(u, b);
   }
 
-  @Roles("HR_LEAD")
+  @Roles("ADMIN", "HR_LEAD")
   @Get("forms/team")
   teamForms(@Actor() actor: User, @Query() query: unknown) {
     return this.service.teamForms(actor, query);
   }
 
+  @Roles("ADMIN", "HR_LEAD", "RECRUITER")
   @Get("forms/:id")
   formDetail(@Actor() actor: User, @Param("id") formId: string) {
     return this.service.formDetail(actor, formId);
   }
 
+  @Roles("ADMIN", "HR_LEAD", "RECRUITER")
   @Get("forms/:id/questions")
   formQuestions(@Actor() actor: User, @Param("id") formId: string) {
     return this.service.formQuestions(actor, formId);
   }
 
+  @Roles("ADMIN", "HR_LEAD", "RECRUITER")
   @Patch("forms/:id")
   updateForm(
     @Actor() actor: User,
@@ -80,6 +83,7 @@ export class SourcesController {
     return this.service.updateForm(actor, formId, body);
   }
 
+  @Roles("ADMIN", "HR_LEAD", "RECRUITER")
   @Post("forms/:id/sync")
   syncForm(@Actor() actor: User, @Param("id") formId: string) {
     return this.service.syncForm(actor, formId);
@@ -100,6 +104,7 @@ export class SourcesController {
     return this.service.formCv(actor, intakeId, preview === "true", response);
   }
 
+  @Roles("ADMIN", "HR_LEAD", "RECRUITER")
   @Post("forms/:id/disconnect")
   async disconnect(
     @Actor()
@@ -174,6 +179,7 @@ export class SourcesController {
     return this.service.ignore(u, rid);
   }
 
+  @Roles("ADMIN", "HR_LEAD", "RECRUITER")
   @Get("documents/:id/download")
   async download(
     @Actor()

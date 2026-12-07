@@ -106,6 +106,26 @@ function nameFrom(s: string) {
   );
 }
 
+function jobTitleWords(value: string) {
+  return value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase()
+    .replace(/đ/g, "d").match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+export function matchesJobTitle(subject: string, title: string) {
+  const words = jobTitleWords(title);
+  if (!words.length) return false;
+  const normalized = jobTitleWords(subject).join(" ");
+  if (` ${normalized} `.includes(` ${words.join(" ")} `)) return true;
+  const bracket = /\[([^\]]{1,120})\]/.exec(subject);
+  const applicationTitle = /(?:Ứng tuyển|ung tuyen|application(?: for)?)\s*[:：-]?\s*([^–—-]{1,120})(?:[–—-]|$)/iu.exec(subject);
+  const titleHint = bracket?.[1] ?? applicationTitle?.[1];
+  if (!titleHint) return false;
+  const hint = jobTitleWords(titleHint);
+  return hint.length > 0 && hint.every((word) => word.length >= 2) &&
+    (hint.length >= 2 || (hint[0]?.length ?? 0) >= 4) &&
+    words.some((_, start) => hint.every((word, index) => words[start + index]?.startsWith(word)));
+}
+
 @Injectable()
 export class SourcesService {
   private busy = false;
@@ -118,7 +138,7 @@ export class SourcesService {
           id: formId,
           status: "CONNECTED",
           googleAccount: {
-            userId: actor.id,
+            ...(actor.role === "ADMIN" ? {} : { userId: actor.id }),
             status: "CONNECTED",
             user: { status: "ACTIVE", groupId: { not: null } },
           },
@@ -277,7 +297,7 @@ export class SourcesService {
         active: true,
         job: { status: "OPEN" },
       },
-      select: { job: { select: { code: true } } },
+      select: { job: { select: { code: true, title: true } } },
     });
     const jobCodes = allocations
       .map(({ job }) => job.code.toUpperCase())
@@ -293,6 +313,17 @@ export class SourcesService {
         new Set(codes),
       );
     }
+    const searchTerms = [...new Set([
+      "Ứng tuyển", "ung tuyen", "application",
+      ...allocations.flatMap(({ job }) => job.title?.match(/[\p{L}\p{N}]{3,}/gu)?.slice(0, 2) ?? []),
+    ])];
+    for (let start = 0; start < searchTerms.length; start += 20) {
+      const terms = searchTerms.slice(start, start + 20)
+        .map((term) => `subject:"${term}"`).join(" ");
+      await this.pollMailQuery(a, groupId, gmail, `has:attachment -in:sent {${terms}}`,
+        undefined, false, allocations.map(({ job }) => job.title));
+    }
+
   }
 
   private async pollMailQuery(
@@ -302,6 +333,7 @@ export class SourcesService {
     query: string,
     jobCodes?: ReadonlySet<string>,
     repliesOnly = false,
+    jobTitles?: string[],
   ) {
     let cursor: string | undefined;
     do {
@@ -361,6 +393,8 @@ export class SourcesService {
               jobCodes.has(code),
             ))
         )
+          continue;
+        if (jobTitles && (outgoing || !files.length || !jobTitles.some((title) => matchesJobTitle(subject, title))))
           continue;
         const plain = parts(message.payload).find(
           (x) => x.mimeType === "text/plain",
@@ -471,36 +505,51 @@ export class SourcesService {
                 mimeType: cv[0].mimeType || null,
               }
             : null;
-          await this.repository.intake.create({
-            data: {
-              source: "GOOGLE_FORMS",
-              sourceKey: key,
-              sourceOwnerId: f.googleAccount.userId,
-              sourceGroupId: f.googleAccount.user.groupId,
-              externalRef: response.responseId,
-              status: map && cv.length === 1 ? "PENDING_REVIEW" : "EXCEPTION",
-              selectedJobGroupId: map?.jobGroupId,
-              payload: {
-                person: {
-                  email: val(fields.email),
-                  fullName: val(fields.fullName),
-                  phone: fields.phone ? val(fields.phone) : "",
+          const stored = await this.repository.transaction(async (tx) => {
+            await tx.$queryRaw`SELECT id FROM "GoogleForm" WHERE id=${f.id}::uuid FOR UPDATE`;
+            const connected = await tx.googleForm.findFirst({
+              where: {
+                id: f.id,
+                status: "CONNECTED",
+                googleAccountId: f.googleAccount.id,
+                googleAccount: { user: { groupId: f.googleAccount.user.groupId, status: "ACTIVE" } },
+              },
+              select: { id: true },
+            });
+            if (!connected) return false;
+            await tx.intake.create({
+              data: {
+                source: "GOOGLE_FORMS",
+                sourceKey: key,
+                sourceOwnerId: f.googleAccount.userId,
+                sourceGroupId: f.googleAccount.user.groupId,
+                externalRef: response.responseId!,
+                status: map && cv.length === 1 ? "PENDING_REVIEW" : "EXCEPTION",
+                selectedJobGroupId: map?.jobGroupId,
+                payload: {
+                  person: {
+                    email: val(fields.email),
+                    fullName: val(fields.fullName),
+                    phone: fields.phone ? val(fields.phone) : "",
+                  },
+                  cv: file,
+                  customAnswers,
                 },
-                cv: file,
-                customAnswers,
+                mappingSnapshot: {
+                  option: opt || null,
+                  jobGroupId: map?.jobGroupId || null,
+                },
               },
-              mappingSnapshot: {
-                option: opt || null,
-                jobGroupId: map?.jobGroupId || null,
-              },
-            },
+            });
+            return true;
           });
+          if (!stored) return;
         }
       }
       cursor = batch.data.nextPageToken || undefined;
     } while (cursor);
-    await this.repository.googleForm.update({
-      where: { id: f.id },
+    await this.repository.googleForm.updateMany({
+      where: { id: f.id, status: "CONNECTED", googleAccountId: f.googleAccount.id },
       data: { lastSyncAt: new Date(), lastError: null },
     });
   }
@@ -582,13 +631,13 @@ export class SourcesServiceHttp {
 
   async teamForms(actor: User, query: unknown) {
     requireThat(
-      actor.role === "HR_LEAD" && actor.groupId,
+      actor.role === "ADMIN" || (actor.role === "HR_LEAD" && actor.groupId),
       "Group lead required",
       "forbidden",
     );
     const p = page(query);
     return this.repository.googleForm.findMany({
-      where: { googleAccount: { user: { groupId: actor.groupId } } },
+      where: actor.role === "ADMIN" ? {} : { googleAccount: { user: { groupId: actor.groupId } } },
       select: {
         id: true,
         title: true,
@@ -606,13 +655,22 @@ export class SourcesServiceHttp {
   async formDetail(actor: User, formId: string) {
     parse(id, formId);
     const form = await this.repository.googleForm.findFirst({
-      where: { id: formId, googleAccount: { userId: actor.id } },
+      where: {
+        id: formId,
+        ...(actor.role === "ADMIN" ? {} : {
+          googleAccount: actor.role === "HR_LEAD" && actor.groupId
+            ? { user: { groupId: actor.groupId } } : { userId: actor.id },
+        }),
+      },
       select: {
         id: true,
         title: true,
         mode: true,
         status: true,
+        responseUrl: true,
+        googleAccount: { select: { userId: true, user: { select: { groupId: true } } } },
         fieldMapping: true,
+
         lastSyncAt: true,
         lastError: true,
         mappings: {
@@ -628,17 +686,19 @@ export class SourcesServiceHttp {
       },
     });
     requireThat(form, "Form not found", "missing");
-    return form;
+    const { googleAccount, ...record } = form;
+    return { ...record, ownerGroupId: googleAccount.user.groupId,
+      canManage: actor.role === "ADMIN" || googleAccount.userId === actor.id };
   }
 
   async formQuestions(actor: User, formId: string) {
     parse(id, formId);
     const form = await this.repository.googleForm.findFirst({
-      where: { id: formId, googleAccount: { userId: actor.id } },
-      select: { externalId: true },
+      where: { id: formId, ...(actor.role === "ADMIN" ? {} : { googleAccount: { userId: actor.id } }) },
+      select: { externalId: true, googleAccount: true },
     });
     requireThat(form, "Form not found", "missing");
-    const account = await this.g.own(actor);
+    const account = form.googleAccount;
     const forms = google.forms({
       version: "v1",
       auth: await this.g.auth(account),
@@ -679,34 +739,54 @@ export class SourcesServiceHttp {
     const api = google.forms({ version: "v1", auth: await this.g.auth(a) });
     const f = (await api.forms.get({ formId: v.externalId })).data;
     await this.validateMapping(u, v, f);
-    return this.repository.googleForm.create({
-      data: {
-        googleAccountId: a.id,
-        externalId: v.externalId,
-        title: f.info?.title || "Google Form",
-        responseUrl: v.responseUrl || f.responderUri,
-        mode: v.mode,
-        fieldMapping: v.fieldMapping,
-        status: "CONNECTED",
-        mappings: { create: v.jobMappings },
-      },
-      include: { mappings: true },
-    });
+    const data = {
+      googleAccountId: a.id,
+      title: f.info?.title || "Google Form",
+      responseUrl: v.responseUrl || f.responderUri,
+      mode: v.mode,
+      fieldMapping: v.fieldMapping,
+      status: "CONNECTED" as const,
+      mappings: { create: v.jobMappings },
+    };
+    return this.repository.transaction(async (tx) => {
+      for (const mapping of v.jobMappings) await assigned(tx, u, mapping.jobGroupId);
+      const existing = await tx.googleForm.findUnique({
+        where: { externalId: v.externalId },
+        select: { id: true, status: true, googleAccountId: true, _count: { select: { mappings: true } } },
+      });
+      if (existing) {
+        // Reuse the form ID so responses already imported are still deduplicated.
+        requireThat(existing.status === "DISCONNECTED" && (existing.googleAccountId === a.id || existing._count.mappings === 0),
+          "Biểu mẫu đang được quản lý bởi một kết nối khác.", "conflict");
+        return tx.googleForm.update({
+          where: {
+            id: existing.id, status: "DISCONNECTED",
+            OR: [{ googleAccountId: a.id }, { mappings: { none: {} } }],
+          },
+          data: { ...data, mappings: { deleteMany: {}, create: v.jobMappings } },
+          include: { mappings: true },
+        });
+      }
+      return tx.googleForm.create({
+        data: { ...data, externalId: v.externalId },
+        include: { mappings: true },
+      });
+    }, { isolationLevel: "Serializable" });
   }
 
   async updateForm(actor: User, formId: string, body: unknown) {
     parse(id, formId);
     const input = parse(formUpdateSchema, body);
     const form = await this.repository.googleForm.findFirst({
-      where: { id: formId, googleAccount: { userId: actor.id } },
-      include: { googleAccount: true },
+      where: { id: formId, ...(actor.role === "ADMIN" ? {} : { googleAccount: { userId: actor.id } }) },
+      include: { googleAccount: { include: { user: true } } },
     });
     requireThat(form, "Form not found", "missing");
     const auth = await this.g.auth(form.googleAccount);
     const api = google.forms({ version: "v1", auth });
     const definition = (await api.forms.get({ formId: form.externalId })).data;
     await this.validateMapping(
-      actor,
+      form.googleAccount.user,
       { ...input, externalId: form.externalId, mode: form.mode },
       definition,
     );
@@ -714,9 +794,9 @@ export class SourcesServiceHttp {
       async (tx) => {
         await tx.$queryRaw`SELECT id FROM "GoogleForm" WHERE id=${formId}::uuid FOR UPDATE`;
         for (const mapping of input.jobMappings)
-          await assigned(tx, actor, mapping.jobGroupId);
+          await assigned(tx, form.googleAccount.user, mapping.jobGroupId);
         return tx.googleForm.update({
-          where: { id: formId },
+          where: { id: formId, googleAccountId: form.googleAccountId },
           data: {
             fieldMapping: input.fieldMapping,
             responseUrl: input.responseUrl,
@@ -815,7 +895,7 @@ export class SourcesServiceHttp {
     id: string,
   ) {
     const r = await this.repository.googleForm.updateMany({
-      where: { id, googleAccount: { userId: u.id } },
+      where: { id, ...(u.role === "ADMIN" ? {} : { googleAccount: { userId: u.id } }) },
       data: { status: "DISCONNECTED" },
     });
     requireThat(r.count, "Form not found", "missing");
@@ -827,6 +907,7 @@ export class SourcesServiceHttp {
     const recent = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
     const lead = actor.role === "HR_LEAD";
     const scope = {
+      ...(actor.role === "RECRUITER" ? { ownerId: actor.id } : {}),
       jobGroup: {
         groupId: actor.groupId ?? "00000000-0000-0000-0000-000000000000",
       },
@@ -902,7 +983,37 @@ export class SourcesServiceHttp {
           })
         : [],
     ]);
+    const transfers = actor.groupId ? await this.repository.operation.findMany({
+      where: { type: "INTERVIEW_HANDOVER", status: "SUCCEEDED", createdAt: { gte: recent },
+        payload: { path: ["recipientId"], equals: actor.id } },
+      select: { id: true, createdAt: true, payload: true },
+      orderBy: { createdAt: "desc" }, take: 30,
+    }) : [];
+    const transferIds = transfers.flatMap(({ payload }) =>
+      (payload as { interviewIds: string[] }).interviewIds);
+    const assignedInterviews = transferIds.length ? await this.repository.interview.findMany({
+      where: { id: { in: transferIds }, coordinatorId: actor.id,
+        application: { jobGroup: { groupId: actor.groupId! } } },
+      select: { id: true, application: { select: { candidate: { select: { fullName: true } } } } },
+    }) : [];
+    const assignedById = new Map(assignedInterviews.map((item) => [item.id, item]));
+    const delivered = new Set<string>();
+    const handovers = transfers.flatMap((transfer) =>
+      (transfer.payload as { interviewIds: string[] }).interviewIds.flatMap((interviewId) => {
+        const item = assignedById.get(interviewId);
+        if (!item || delivered.has(interviewId)) return [];
+        delivered.add(interviewId);
+        return [{
+          id: `interview-handover:${transfer.id}:${interviewId}`,
+          title: "Bạn được bàn giao lịch phỏng vấn",
+          detail: item.application.candidate.fullName,
+          at: transfer.createdAt,
+          href: `/interviews?interview=${interviewId}`,
+        }];
+      }),
+    );
     return [
+      ...handovers,
       ...mail.map((item) => ({
         id: `mail:${item.id}`,
         title: "Thư Gmail mới",
@@ -1186,6 +1297,7 @@ export class SourcesServiceHttp {
       const code = jobs.filter((g) =>
         subject.includes(g.job.code.toLowerCase()),
       );
+      const titles = jobs.filter((g) => matchesJobTitle(subject, g.job.title));
       return {
         ...r,
         emailMessage:
@@ -1198,10 +1310,7 @@ export class SourcesServiceHttp {
                   "CONNECTED",
               }
             : undefined,
-        suggestedJobs: (code.length
-          ? code
-          : jobs.filter((g) => subject.includes(g.job.title.toLowerCase()))
-        ).map((g) => ({
+        suggestedJobs: (titles.length ? titles : code).map((g) => ({
           jobGroupId: g.id,
           code: g.job.code,
           title: g.job.title,

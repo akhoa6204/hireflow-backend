@@ -321,7 +321,7 @@ export class ApplicationsService {
     q: any,
   ) {
     const p = page(q);
-    requireThat(u.role !== "ADMIN" && u.groupId, "Group required", "forbidden");
+    requireThat(u.role === "ADMIN" || u.groupId, "Group required", "forbidden");
     const { search, includeTotal, ...filters } = parse(
       z.object({
         jobId: id.optional(),
@@ -334,7 +334,8 @@ export class ApplicationsService {
     );
     const where: Prisma.ApplicationWhereInput = {
       ...filters,
-      jobGroup: { groupId: u.groupId },
+      ...(u.role === "ADMIN" ? {} : { jobGroup: { groupId: u.groupId! } }),
+      ...(u.role === "RECRUITER" ? { ownerId: u.id } : {}),
       ...(search
         ? {
             candidate: {
@@ -370,6 +371,7 @@ export class ApplicationsService {
 
     a: string,
   ) {
+    parse(id, a);
     await appAccess(this.repository, u, a);
     const application = await this.repository.application.findUnique({
       where: { id: a },
@@ -377,6 +379,9 @@ export class ApplicationsService {
         candidate: true,
         job: true,
         talent: { select: { id: true, expiresAt: true, revokedAt: true } },
+        jobGroup: { select: { group: { select: {
+          driveBackupEnabledAt: true, driveBackupFolderId: true,
+        } } } },
         documents: {
           select: {
             id: true,
@@ -384,6 +389,11 @@ export class ApplicationsService {
             size: true,
             version: true,
             mimeType: true,
+            createdAt: true,
+            storageKey: true,
+            driveBackupCompletedAt: true,
+            driveBackupDestinationId: true,
+            driveBackupError: true,
           },
         },
         interviews: {
@@ -415,7 +425,7 @@ export class ApplicationsService {
         histories: true,
         proposals: true,
         intakes: {
-          where: { sourceGroupId: u.groupId! },
+          where: { sourceGroupId: u.role === "ADMIN" ? undefined : u.groupId! },
           select: {
             id: true,
             source: true,
@@ -431,7 +441,13 @@ export class ApplicationsService {
     const phone = application.candidate.phone;
     const sharedPhone = phone
       ? (await this.repository.candidate.count({
-          where: { phone, id: { not: application.candidateId } },
+          where: {
+            phone, id: { not: application.candidateId },
+            ...(u.role === "ADMIN" ? {} : { applications: { some: {
+              jobGroup: { groupId: u.groupId! },
+              ...(u.role === "RECRUITER" ? { ownerId: u.id } : {}),
+            } } }),
+          },
         })) > 0
       : false;
     const intakes = application.intakes.map(({ payload, ...intake }) => {
@@ -451,7 +467,25 @@ export class ApplicationsService {
             : undefined,
       };
     });
-    return { ...application, intakes, sharedPhone };
+    const { documents, jobGroup, ...details } = application;
+    const backup = jobGroup?.group;
+    return { ...details, intakes, sharedPhone, documents: documents.map(({
+      storageKey, createdAt, driveBackupCompletedAt, driveBackupDestinationId, driveBackupError, ...document
+    }) => {
+      const eligible = backup?.driveBackupFolderId && backup.driveBackupEnabledAt &&
+        createdAt >= backup.driveBackupEnabledAt && !storageKey.startsWith("demo-metadata-only/");
+      return {
+        ...document,
+        driveBackup: driveBackupCompletedAt
+          ? { status: "completed", completedAt: driveBackupCompletedAt }
+          : eligible ? {
+            status: driveBackupError && (!driveBackupDestinationId || driveBackupDestinationId === backup.driveBackupFolderId)
+              ? "failed" : "pending",
+            reason: driveBackupError && (!driveBackupDestinationId || driveBackupDestinationId === backup.driveBackupFolderId)
+              ? driveBackupError : undefined,
+          } : { status: "excluded" },
+      };
+    }) };
   }
 
   async profile(

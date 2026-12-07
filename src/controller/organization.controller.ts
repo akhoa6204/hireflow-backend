@@ -28,6 +28,12 @@ export class OrganizationController {
     return this.service.list(u, q);
   }
 
+  @Roles("HR_LEAD", "RECRUITER")
+  @Post("me/group/leave")
+  leaveGroup(@Actor() actor: User) {
+    return this.service.leaveGroup(actor);
+  }
+
   @Get("groups")
   groups(
     @Actor()
@@ -40,6 +46,24 @@ export class OrganizationController {
   @Get("users/:id")
   userDetail(@Actor() actor: User, @Param("id") userId: string) {
     return this.service.userDetail(actor, userId);
+  }
+
+  @Roles("ADMIN", "HR_LEAD")
+  @Get("groups/:id/lead-transition")
+  leadTransition(@Actor() actor: User, @Param("id") groupId: string) {
+    return this.service.leadTransition(actor, groupId);
+  }
+
+  @Roles("ADMIN", "HR_LEAD")
+  @Post("groups/:id/lead-transition")
+  startLeadTransition(@Actor() actor: User, @Param("id") groupId: string, @Body() body: unknown) {
+    return this.service.startLeadTransition(actor, groupId, body);
+  }
+
+  @Roles("ADMIN")
+  @Post("groups/:id/lead-appointment")
+  appointGroupLead(@Actor() actor: User, @Param("id") groupId: string, @Body() body: unknown) {
+    return this.service.appointGroupLead(actor, groupId, body);
   }
 
   @Get("groups/:id")

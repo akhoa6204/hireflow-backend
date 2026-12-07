@@ -78,3 +78,18 @@ Trong **Cấu hình hệ thống → Cloudinary**, chỉnh **Thư mục gốc l�
 - Năm và tháng tính theo thời điểm tải lên tại Việt Nam. Dynamic dùng `asset_folder` và tách đường dẫn thư mục khỏi Public ID. Fixed dùng `folder` và Cloudinary trả về Public ID đầy đủ. Màn hình quản trị hiển thị mode do Cloudinary báo qua Admin API.
 - Public ID mới dùng UUID và phần mở rộng chuẩn của tệp raw. Backend lưu chính Public ID từ phản hồi Cloudinary để phục vụ xem, tải và dọn tệp thử hoặc tệp chưa nhập thành công. Thay đổi thư mục gốc không cập nhật các bản ghi cũ. Giữ nguyên Cloudinary product environment chứa các tài liệu cũ.
 - CV vẫn dùng `resource_type: raw` và `type: authenticated`. Đường dẫn Cloudinary ký ngắn hạn chỉ được gọi bên trong backend sau khi kiểm tra quyền của nhóm. Giữ cấu hình **Allow delivery of PDF and ZIP files** đang dùng.
+
+### Google Picker for team CV backup destinations
+
+Enable Google Picker API in the same Google Cloud project as the backend Drive OAuth client.
+In **System configuration → Google integration**, enter the Google Cloud project number and
+the restricted browser API key. Picker reuses the Google OAuth Client ID already configured
+in that tab. Authorize the frontend origin on the OAuth web client, and restrict the browser
+key to the frontend origin and `https://docs.google.com/*` with Google Picker API enabled.
+The API key is encrypted at rest and delivered to the team lead's browser when opening Picker.
+Configuration changes take effect without rebuilding the frontend. Existing
+`VITE_GOOGLE_PICKER_*` settings are used as a fallback when neither runtime Picker field is set.
+
+The team lead selects the folder using the same Google account connected in HireFlow.
+Picker uses a browser token limited to `drive.file`. The backend independently validates
+authorization and write access before saving the destination.

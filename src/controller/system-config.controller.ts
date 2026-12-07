@@ -47,7 +47,10 @@ export class SystemConfigController {
     let verified: ConfigValues | undefined;
     if (group === "google" || group === "cloudinary" || group === "smtp") {
       const proposed = await this.service.preview(group, values);
-      if (integrationReady(group, proposed)) {
+      const pickerOnly = group === "google" && Object.keys(values).every((key) =>
+        key === "GOOGLE_PICKER_PROJECT_NUMBER" || key === "GOOGLE_PICKER_API_KEY",
+      );
+      if (!pickerOnly && integrationReady(group, proposed)) {
         const result = await this.checks.test(group, proposed);
         requireThat(result.ok, result.message);
       }

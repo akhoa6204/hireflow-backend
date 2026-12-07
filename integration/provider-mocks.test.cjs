@@ -51,15 +51,18 @@ test("mock Gmail, Forms and Drive ingest safely, preserve cross-group ownership 
       if (q === "newer_than:30d -in:sent") return { data: { messages: replyIds.map(id => ({ id, threadId: `test-thread-${key}` })) } };
       if (q === "label:HireFlow") return { data: { messages: [] } };
       assert.match(q, /has:attachment -in:sent/);
-      assert.match(q, /subject:"HF-DEMO-001"/);
+      if (q.includes('subject:"Ứng tuyển"')) {
+        return { data: { messages: [{ id: `title-intake-${key}` }, { id: `unmatched-${key}` }] } };
+      }
+      if (!q.includes('subject:"HF-DEMO-001"')) return { data: { messages: [] } };
       autoSearches++;
       return { data: { messages: [{ id: inbox }, { id: `unmatched-${key}` }] } };
     },
     get: async ({ id }) => ({ data: {
-      id, threadId: `test-thread-${key}`, labelIds: [],
+      id, threadId: id.startsWith("title-intake-") ? `title-thread-${key}` : `test-thread-${key}`, labelIds: [],
       payload: { headers: [
         { name: "From", value: `Mai Văn Demo <${address}>` },
-        { name: "To", value: owner.email }, { name: "Subject", value: id.startsWith("unmatched-") ? "CV không có mã Job" : "Ứng tuyển [HF-DEMO-001]" },
+        { name: "To", value: owner.email }, { name: "Subject", value: id.startsWith("unmatched-") ? "CV không có mã Job" : id.startsWith("title-intake-") ? "Ứng tuyển [Backend Dev] - Mai" : "Ứng tuyển [HF-DEMO-001]" },
         { name: "Message-ID", value: `<${id}@hireflow.test>` },
       ], parts: id.endsWith("-text") ? [] : [{ filename: "CV.pdf", mimeType: "application/pdf", body: { size: bytes.length, attachmentId: "cv" } }] },
     } }),
@@ -117,6 +120,12 @@ test("mock Gmail, Forms and Drive ingest safely, preserve cross-group ownership 
     await sources.pollMail(owner.google, owner.groupId);
     assert.equal(autoSearches, 2);
     assert.equal(await db.emailMessage.count({ where: { externalId: `unmatched-${key}` } }), 0);
+    const byTitle = await db.intake.findUniqueOrThrow({
+      where: { sourceKey: `mail:${owner.google.id}:title-intake-${key}` },
+    });
+    assert.equal(byTitle.status, "PENDING_REVIEW");
+    const matches = (await service.intakes(owner, { page: "1", limit: "100" })).find(item => item.id === byTitle.id);
+    assert.ok(matches.suggestedJobs.some(item => item.jobGroupId === first.id));
     const receiptA = await db.intake.findUniqueOrThrow({ where: { sourceKey: `mail:${owner.google.id}:${inbox}` } });
     assert.equal(receiptA.status, "PENDING_REVIEW");
     assert.ok((await service.notifications(owner)).some(item => item.id.startsWith("mail:")));
@@ -166,7 +175,7 @@ test("mock Gmail, Forms and Drive ingest safely, preserve cross-group ownership 
 
     form = await db.googleForm.create({ data: {
       googleAccountId: owner.google.id, externalId: `test-form-${key}`, title: "Disposable Form mock",
-      mode: "MULTIPLE_JOBS", status: "DISCONNECTED",
+      mode: "MULTIPLE_JOBS", status: "CONNECTED",
       fieldMapping: { fullName: "name", email: "email", cv: "cv", job: "position",
         custom: [{ label: "Có thể bắt đầu", questionId: "availability" }] },
     }, include: { mappings: true } });

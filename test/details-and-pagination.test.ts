@@ -75,7 +75,17 @@ test("lead can save removals and additions in the same group transaction", async
       findUnique: async () => ({ groupId: null, role: "RECRUITER", status: "ACTIVE" }),
       update: async (args: unknown) => updated.push(args),
     },
-    formMapping: noWork,
+    googleForm: {
+      updateMany: async (args: unknown) => assert.deepEqual(args, {
+        where: { googleAccount: { userId: removedId } },
+        data: { status: "DISCONNECTED" },
+      }),
+    },
+    formMapping: {
+      deleteMany: async (args: unknown) => assert.deepEqual(args, {
+        where: { form: { googleAccount: { userId: removedId } }, jobGroup: { groupId } },
+      }),
+    },
     application: noWork,
     job: noWork,
     interview: noWork,
@@ -110,12 +120,12 @@ test("reactivation cannot restore a second active lead in the group", async () =
   await assert.rejects(new OrganizationService(repo).reactivate(admin, resourceId), { message: "Group already has lead" });
 });
 
-test("form detail stays scoped to the connected account owner", async () => {
+test("lead form detail remains scoped to their group", async () => {
   const repo = {
     googleForm: {
       findFirst: async (args: { where: unknown; select: Record<string, unknown> }) => {
-        assert.deepEqual(args.where, { id: resourceId, googleAccount: { userId: actor.id } });
-        assert.equal(args.select.googleAccount, undefined);
+        assert.deepEqual(args.where, { id: resourceId, googleAccount: { user: { groupId } } });
+        assert.deepEqual(args.select.googleAccount, { select: { userId: true, user: { select: { groupId: true } } } });
         return null;
       },
     },
@@ -176,4 +186,86 @@ test("operation status scopes by requester and excludes provider payload", async
     },
   } as unknown as CommunicationRepository;
   assert.equal((await new MailService(repo, {} as never).operationStatus(actor, resourceId)).status, "UNKNOWN");
+});
+
+test("only admins can change a recruiting role and only while the account is unassigned", async () => {
+  const admin = { ...actor, role: "ADMIN" } as User;
+  const record: { role: User["role"]; groupId: string | null } = { role: "RECRUITER", groupId: null };
+  const tx = {
+    user: {
+      findUnique: async () => record,
+      update: async ({ where, data }: { where: unknown; data: unknown }) => {
+        assert.deepEqual(where, { id: resourceId, groupId: null, role: "RECRUITER" });
+        assert.deepEqual(data, { fullName: "Test Recruiter", role: "HR_LEAD" });
+        return { role: "HR_LEAD" };
+      },
+    },
+  };
+  const repo = {
+    transaction: async (operation: (client: typeof tx) => unknown) => operation(tx),
+  } as unknown as OrganizationRepository;
+  const service = new OrganizationService(repo);
+  const input = { fullName: "Test Recruiter", role: "HR_LEAD" };
+
+  await assert.rejects(service.updateUser(actor, resourceId, input), { message: "Forbidden" });
+  assert.equal((await service.updateUser(admin, resourceId, input)).role, "HR_LEAD");
+  record.groupId = groupId;
+  await assert.rejects(service.updateUser(admin, resourceId, input), {
+    message: "Chỉ đổi được vai trò khi tài khoản chưa thuộc nhóm.",
+  });
+  record.groupId = null;
+  await assert.rejects(service.updateUser(admin, resourceId, { ...input, role: "ADMIN" }), {
+    message: "Chỉ được đổi giữa Chuyên viên tuyển dụng và Trưởng nhóm tuyển dụng.",
+  });
+});
+
+test("lead appointment transfers current lead work and recorded work still held by the temporary assignee", async () => {
+  const admin = { ...actor, role: "ADMIN" } as User;
+  const temporaryId = "3baf77be-f960-4771-bbc0-82bb21f99616";
+  const successorId = "f25cbded-bc84-44ac-bc42-8156730b8285";
+  const transition = {
+    sourceId: actor.id,
+    temporaryId,
+    applicationIds: [resourceId],
+    jobIds: [groupId],
+    sharedJobIds: [temporaryId],
+  };
+  const tx = {
+    $queryRaw: async () => [],
+    group: {
+      findUniqueOrThrow: async () => ({ leadTransition: transition }),
+      update: async () => ({}),
+    },
+    user: {
+      findFirst: async ({ where }: { where: { id: unknown } }) =>
+        where.id === successorId ? { id: successorId, groupId, role: "RECRUITER" } : null,
+      updateMany: async () => ({ count: 1 }),
+      update: async () => ({ id: successorId }),
+    },
+    application: {
+      updateMany: async ({ where, data }: { where: Record<string, unknown>; data: unknown }) => {
+        assert.deepEqual(where.OR, [{ ownerId: actor.id }, { id: { in: transition.applicationIds }, ownerId: temporaryId }]);
+        assert.deepEqual(data, { ownerId: successorId });
+        return { count: 1 };
+      },
+    },
+    job: {
+      updateMany: async ({ where, data }: { where: Record<string, unknown>; data: unknown }) => {
+        assert.equal(where.ownerId, actor.id);
+        assert.deepEqual(where.groups, { some: { groupId }, every: { groupId } });
+        assert.deepEqual(data, { ownerId: successorId });
+        return { count: 1 };
+      },
+    },
+    interview: { findMany: async () => [] },
+    operation: { create: async () => ({}) },
+  };
+  const repo = {
+    transaction: async (operation: (client: typeof tx) => unknown) => operation(tx),
+  } as unknown as OrganizationRepository;
+  const service = new OrganizationService(repo);
+  await assert.rejects(service.appointGroupLead(actor, groupId, { successorId }), { message: "Forbidden" });
+  assert.deepEqual(await service.appointGroupLead(admin, groupId, { successorId }), {
+    applicationCount: 1, jobCount: 1, sharedJobCount: 1, interviewsTransferred: 0,
+  });
 });

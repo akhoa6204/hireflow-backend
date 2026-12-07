@@ -121,6 +121,7 @@ export class TalentService {
       },
       application: {
         jobGroup: { groupId: u.groupId },
+        ...(u.role === "RECRUITER" ? { ownerId: u.id } : {}),
         status: "REJECTED",
         ...(jobId ? { jobId: { not: jobId } } : {}),
         ...(level || target?.job.level
@@ -178,7 +179,7 @@ export class TalentService {
         const entry = await tx.talentEntry.findFirst({
           where: {
             id: entryId,
-            application: { jobGroup: { groupId: actor.groupId! } },
+            application: { jobGroup: { groupId: actor.groupId! }, ...(actor.role === "RECRUITER" ? { ownerId: actor.id } : {}) },
           },
           include: {
             application: {
@@ -287,7 +288,7 @@ export class TalentService {
         id: tid,
         revokedAt: null,
         expiresAt: { gt: new Date() },
-        application: { status: "REJECTED", jobGroup: { groupId: u.groupId } },
+        application: { status: "REJECTED", jobGroup: { groupId: u.groupId }, ...(u.role === "RECRUITER" ? { ownerId: u.id } : {}) },
       },
       data: { revokedAt: new Date() },
     });

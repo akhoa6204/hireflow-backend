@@ -20,7 +20,7 @@ import { ApplicationsService } from "../service/applications.service";
 export class ApplicationsController {
   constructor(private readonly service: ApplicationsService) {}
 
-  @Roles("HR_LEAD", "RECRUITER")
+  @Roles("ADMIN", "HR_LEAD", "RECRUITER")
   @Get("applications")
   list(
     @Actor()
@@ -34,7 +34,7 @@ export class ApplicationsController {
   @Roles("HR_LEAD", "RECRUITER")
   @Post("applications")
   @UseInterceptors(
-    FileInterceptor("cv", { limits: { fileSize: cvLimit, fields: 6 } }),
+    FileInterceptor("cv", { limits: { fileSize: cvLimit, files: 1, fields: 8 } }),
   )
   create(
     @Actor() u: User,

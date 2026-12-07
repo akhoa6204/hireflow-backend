@@ -161,12 +161,16 @@ export async function appAccess(
   write = false,
 ) {
   requireThat(
-    u.role !== "ADMIN" && u.groupId,
+    u.role === "ADMIN" ? !write : Boolean(u.groupId),
     "Group access required",
     "forbidden",
   );
   const a = await db.application.findFirst({
-    where: { id: appId, jobGroup: { groupId: u.groupId! } },
+    where: {
+      id: appId,
+      ...(u.role === "ADMIN" ? {} : { jobGroup: { groupId: u.groupId! } }),
+      ...(u.role === "RECRUITER" ? { ownerId: u.id } : {}),
+    },
     include: { jobGroup: true, candidate: true, job: true },
   });
   requireThat(a, "Application not found", "missing");

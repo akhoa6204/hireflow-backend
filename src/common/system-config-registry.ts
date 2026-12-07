@@ -62,6 +62,12 @@ export const registry = {
     true,
   ),
   GOOGLE_REDIRECT_URI: field("google", "URL callback OAuth", web),
+  GOOGLE_PICKER_PROJECT_NUMBER: field(
+    "google",
+    "Google Picker · Project Number",
+    plain.regex(/^\d*$/, "Project Number chỉ gồm chữ số."),
+  ),
+  GOOGLE_PICKER_API_KEY: field("google", "Google Picker · API Key", sensitive.trim(), "", true),
   CLOUDINARY_CLOUD_NAME: field(
     "cloudinary",
     "Tên Cloudinary cloud",

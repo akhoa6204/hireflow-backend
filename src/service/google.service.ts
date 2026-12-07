@@ -10,6 +10,8 @@ import { SystemConfigService } from "./system-config.service";
 import { GoogleRepository } from "../repo/google.repository";
 import { demoDocumentEnabled } from "../common/demo-document";
 
+export const DRIVE_BACKUP_SCOPE = "https://www.googleapis.com/auth/drive.file";
+
 const scopes = [
   "openid",
   "email",
@@ -98,6 +100,19 @@ export class GoogleServiceHttp {
     private g: GoogleService,
   ) {}
 
+  async drivePickerConfig() {
+    const values = await this.g.settings();
+    if (!values.GOOGLE_ENABLED) return { enabled: false };
+    return {
+      enabled: true,
+      picker: values.GOOGLE_PICKER_PROJECT_NUMBER || values.GOOGLE_PICKER_API_KEY ? {
+        clientId: values.GOOGLE_CLIENT_ID,
+        projectNumber: values.GOOGLE_PICKER_PROJECT_NUMBER,
+        apiKey: values.GOOGLE_PICKER_API_KEY,
+      } : null,
+    };
+  }
+
   async status(u: User) {
     const account = await this.repository.googleAccount.findUnique({
       where: { userId: u.id },
@@ -116,6 +131,7 @@ export class GoogleServiceHttp {
     u: User,
 
     res: any,
+    returnTo?: string,
   ) {
     requireThat(
       /^[a-f0-9]{64}$/i.test(process.env.TOKEN_ENCRYPTION_KEY ?? ""),
@@ -123,8 +139,12 @@ export class GoogleServiceHttp {
     );
     const settings = await this.g.settings();
     const client = this.g.client(settings);
+    const backup = u.role === "HR_LEAD" && u.groupId
+      ? await this.repository.group.findUnique({ where: { id: u.groupId }, select: { driveBackupEnabledAt: true } })
+      : null;
     const verifier = token();
     const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const teamReturn = u.role === "HR_LEAD" && Boolean(u.groupId) && returnTo === "team";
     res.cookie("hf_google_state", verifier, {
       httpOnly: true,
       sameSite: "lax",
@@ -141,8 +161,8 @@ export class GoogleServiceHttp {
         code_challenge_method: "S256" as NonNullable<
           Parameters<typeof client.generateAuthUrl>[0]
         >["code_challenge_method"],
-        scope: scopes,
-        state: jwt.sign({ uid: u.id, challenge, oauth: oauthIdentity(settings), purpose: "google" }, secret(), {
+        scope: teamReturn || backup?.driveBackupEnabledAt ? [...scopes, DRIVE_BACKUP_SCOPE] : scopes,
+        state: jwt.sign({ uid: u.id, challenge, oauth: oauthIdentity(settings), purpose: "google", returnTo: teamReturn ? "team" : undefined }, secret(), {
           expiresIn: "10m",
           audience: "google-connect",
         }),
@@ -225,7 +245,8 @@ export class GoogleServiceHttp {
       create: { ...data, userId: u.id },
       update: data,
     });
-    res.redirect(`${process.env.APP_ORIGIN}/profile?google=connected`);
+    const destination = v.returnTo === "team" && u.role === "HR_LEAD" ? "team" : "profile";
+    res.redirect(`${process.env.APP_ORIGIN}/${destination}?google=connected`);
   }
 
   async disconnect(u: User) {

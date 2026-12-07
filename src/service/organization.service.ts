@@ -30,6 +30,22 @@ const groupFields = z.object({
     .optional(),
 });
 
+const transitionSchema = z.object({
+  sourceId: id,
+  temporaryId: id,
+  applicationIds: z.array(id),
+  jobIds: z.array(id),
+  sharedJobIds: z.array(id),
+  interviewIds: z.array(id).optional(),
+});
+
+function openInterviewsFor(userId: string): Prisma.InterviewWhereInput {
+  return {
+    status: { in: ["PENDING", "SCHEDULED"] },
+    OR: [{ coordinatorId: userId }, { coordinatorId: null, organizerId: userId }],
+  };
+}
+
 @Injectable()
 export class OrganizationService {
   constructor(
@@ -63,7 +79,7 @@ export class OrganizationService {
         u.role === "ADMIN"
           ? {}
           : { id: u.groupId || "00000000-0000-0000-0000-000000000000" },
-      include: { users: { select: safeUser } },
+      select: { id: true, name: true, description: true, users: { select: safeUser } },
     });
   }
 
@@ -96,11 +112,165 @@ export class OrganizationService {
         id: true,
         name: true,
         description: true,
+        driveBackupEnabledAt: true,
+        driveBackupFolderId: true,
+        leadTransition: actor.role !== "RECRUITER",
         users: { select: safeUser, orderBy: { fullName: "asc" } },
       },
     });
     requireThat(group, "Group not found", "missing");
     return group;
+  }
+
+  async leadTransition(actor: User, groupId: string) {
+    const group = await this.groupDetail(actor, groupId);
+    const transition = group.leadTransition ? parse(transitionSchema, group.leadTransition) : null;
+    const sourceId = transition?.sourceId ?? group.users.find((user) =>
+      user.role === "HR_LEAD" && user.status === "ACTIVE")?.id;
+    if (!sourceId || (!transition && actor.role !== "ADMIN")) return { transition, jobs: [] };
+    const jobs = await this.repository.transaction((tx) =>
+      tx.job.findMany({
+        where: { ownerId: sourceId, status: { not: "CLOSED" }, groups: { some: { groupId } } },
+        select: { id: true, title: true, groups: { select: { groupId: true } } },
+        orderBy: { title: "asc" },
+      }),
+    );
+    return { transition, jobs: jobs.map(({ groups, ...job }) => ({
+      ...job, shared: groups.some((assignment) => assignment.groupId !== groupId),
+    })) };
+  }
+
+  async startLeadTransition(actor: User, groupId: string, body: unknown) {
+    parse(id, groupId);
+    const { temporaryId } = parse(z.object({ temporaryId: id }), body);
+    requireThat(actor.role === "ADMIN" || (actor.role === "HR_LEAD" && actor.groupId === groupId),
+      "Chỉ Admin hoặc trưởng nhóm hiện tại có thể chọn người tiếp nhận tạm.", "forbidden");
+
+    return this.repository.transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Group" WHERE id=${groupId}::uuid FOR UPDATE`;
+      const group = await tx.group.findUniqueOrThrow({ where: { id: groupId } });
+      requireThat(!group.leadTransition, "Nhóm đã có đợt bàn giao đang chờ Admin.", "conflict");
+      const [source, temporary] = await Promise.all([
+        tx.user.findFirst({ where: { ...(actor.role === "ADMIN" ? {} : { id: actor.id }), groupId, role: "HR_LEAD", status: "ACTIVE" } }),
+        tx.user.findFirst({ where: { id: temporaryId, groupId, role: "RECRUITER", status: "ACTIVE" } }),
+      ]);
+      requireThat(source && temporary, "Chọn một chuyên viên đang hoạt động trong cùng nhóm.", "conflict");
+
+      const applicationWhere = {
+        ownerId: source.id,
+        jobGroup: { groupId, active: true },
+        status: { notIn: ["HIRED", "REJECTED", "WITHDRAWN"] },
+      } satisfies Prisma.ApplicationWhereInput;
+      const [applications, jobs] = await Promise.all([
+        tx.application.findMany({ where: applicationWhere, select: { id: true } }),
+        tx.job.findMany({
+          where: { ownerId: source.id, status: { not: "CLOSED" } },
+          select: { id: true, groups: { select: { groupId: true } } },
+        }),
+      ]);
+      const applicationIds = applications.map(({ id }) => id);
+      const jobIds = jobs.filter((job) => job.groups.every((group) => group.groupId === groupId)).map(({ id }) => id);
+      const sharedJobIds = jobs.filter((job) => job.groups.some((group) => group.groupId !== groupId)).map(({ id }) => id);
+      await tx.application.updateMany({
+        where: { ...applicationWhere, id: { in: applicationIds } },
+        data: { ownerId: temporaryId },
+      });
+      const interviewIds = await this.handoverInterviews(tx, groupId, source.id, temporaryId);
+      await tx.group.update({
+        where: { id: groupId },
+        data: { leadTransition: { sourceId: source.id, temporaryId, applicationIds, jobIds, sharedJobIds, interviewIds } },
+      });
+      return { applicationCount: applicationIds.length, jobCount: jobIds.length, sharedJobCount: sharedJobIds.length, interviewsTransferred: interviewIds.length };
+    }, { isolationLevel: "Serializable" });
+  }
+
+  async appointGroupLead(actor: User, groupId: string, body: unknown) {
+    requireThat(actor.role === "ADMIN", "Forbidden", "forbidden");
+    parse(id, groupId);
+    const { successorId, includeSharedJobs, keepOutgoing, transferWork, expectedSourceId } = parse(z.object({
+      successorId: id,
+      includeSharedJobs: z.boolean().optional(),
+      keepOutgoing: z.boolean().default(false),
+      transferWork: z.boolean().default(false),
+      expectedSourceId: id.optional(),
+    }), body);
+
+    return this.repository.transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Group" WHERE id=${groupId}::uuid FOR UPDATE`;
+      const group = await tx.group.findUniqueOrThrow({ where: { id: groupId } });
+      const transition = group.leadTransition ? parse(transitionSchema, group.leadTransition) : null;
+      const source = transition ?? await tx.user.findFirst({
+        where: { groupId, role: "HR_LEAD", status: "ACTIVE" },
+        select: { id: true },
+      }).then((lead) => lead && { sourceId: lead.id });
+      requireThat(source, "Nhóm chưa có trưởng nhóm để thay.", "conflict");
+      const { sourceId } = source;
+      requireThat(!expectedSourceId || expectedSourceId === sourceId,
+        "Trưởng nhóm đã thay đổi. Hãy tải lại thông tin nhóm.", "conflict");
+      requireThat(successorId !== sourceId, "Chọn một trưởng nhóm mới.", "conflict");
+      const successor = await tx.user.findFirst({
+        where: {
+          id: successorId, status: "ACTIVE", role: { in: ["RECRUITER", "HR_LEAD"] },
+          OR: [{ groupId }, { groupId: null }],
+        },
+      });
+      requireThat(successor, "Người được bổ nhiệm phải đang hoạt động và thuộc nhóm này hoặc chưa có nhóm.", "conflict");
+      const otherLead = await tx.user.findFirst({
+        where: { groupId, role: "HR_LEAD", status: { not: "DEACTIVATED" },
+          id: { notIn: [sourceId, successorId] } },
+      });
+      requireThat(!otherLead, "Nhóm đã có trưởng nhóm khác. Hãy kiểm tra lại.", "conflict");
+
+      let applicationCount = 0;
+      let interviewsTransferred = 0;
+      if (!keepOutgoing || transferWork) {
+        const applications = await tx.application.updateMany({
+          where: {
+            OR: [
+              { ownerId: sourceId },
+              ...(transition ? [{ id: { in: transition.applicationIds }, ownerId: transition.temporaryId }] : []),
+            ],
+            jobGroup: { groupId, active: true },
+            status: { notIn: ["HIRED", "REJECTED", "WITHDRAWN"] },
+          },
+          data: { ownerId: successorId },
+        });
+        applicationCount = applications.count;
+        const fromOutgoing = await this.handoverInterviews(tx, groupId, sourceId, successorId);
+        const fromTemporary = transition
+          ? await this.handoverInterviews(tx, groupId, transition.temporaryId, successorId, transition.interviewIds ?? [])
+          : [];
+        interviewsTransferred = fromOutgoing.length + fromTemporary.length;
+      }
+      const jobs = await tx.job.updateMany({
+        where: {
+          groups: includeSharedJobs ? { some: { groupId } } : { some: { groupId }, every: { groupId } },
+          ownerId: sourceId,
+          status: { not: "CLOSED" },
+        },
+        data: { ownerId: successorId },
+      });
+      const outgoing = await tx.user.findFirst({ where: { id: sourceId, groupId }, select: { id: true } });
+      if (keepOutgoing) {
+        requireThat(outgoing, "Trưởng nhóm trước đó đã rời nhóm.", "conflict");
+        await tx.user.update({ where: { id: outgoing.id, groupId, role: "HR_LEAD" }, data: { role: "RECRUITER" } });
+      } else if (outgoing) {
+        await this.detachMember(tx, groupId, outgoing.id, true);
+      }
+      await tx.user.update({
+        where: { id: successorId, groupId: successor.groupId, status: "ACTIVE", role: successor.role },
+        data: { role: "HR_LEAD", groupId },
+      });
+      await tx.group.update({ where: { id: groupId }, data: { leadTransition: Prisma.DbNull } });
+      await tx.operation.create({
+        data: {
+          key: `lead-appointment:${token()}`, type: "GROUP_LEAD_APPOINTMENT", status: "SUCCEEDED",
+          payload: { actorId: actor.id, groupId, successorId, ...transition, sourceId, keepOutgoing,
+            applicationCount, jobCount: jobs.count },
+        },
+      });
+      return { applicationCount, jobCount: jobs.count, sharedJobCount: transition?.sharedJobIds.length ?? 0, interviewsTransferred };
+    }, { isolationLevel: "Serializable" });
   }
 
   create(body: unknown) {
@@ -142,8 +312,9 @@ export class OrganizationService {
       "Group forbidden",
       "forbidden",
     );
-    const { memberIds, removeMemberIds, ...fields } = parse(
+    const { memberIds, removeMemberIds, driveBackupEnabled, ...fields } = parse(
       groupFields.partial().extend({
+        driveBackupEnabled: z.boolean().optional(),
         memberIds: z.array(id).optional(),
         removeMemberIds: z.array(id).optional(),
       }),
@@ -157,9 +328,15 @@ export class OrganizationService {
     return this.repository.transaction(
       async (tx) => {
         await tx.$queryRaw`SELECT id FROM "Group" WHERE id=${groupId}::uuid FOR UPDATE`;
-        const group = isAdmin
-          ? await tx.group.update({ where: { id: groupId }, data: fields })
-          : await tx.group.findUniqueOrThrow({ where: { id: groupId } });
+        const current = await tx.group.findUniqueOrThrow({ where: { id: groupId } });
+        const group = isAdmin || driveBackupEnabled !== undefined
+          ? await tx.group.update({ where: { id: groupId }, data: {
+              ...fields,
+              driveBackupEnabledAt: driveBackupEnabled === undefined
+                ? undefined
+                : driveBackupEnabled ? current.driveBackupEnabledAt ?? new Date() : null,
+            } })
+          : current;
         for (const userId of new Set(removeMemberIds)) {
           await this.detachMember(tx, groupId, userId, isAdmin);
         }
@@ -186,17 +363,19 @@ export class OrganizationService {
       async (tx) => {
         const user = await tx.user.findUnique({
           where: { id: userId },
-          select: { role: true },
+          select: { role: true, groupId: true },
         });
         requireThat(user, "User not found", "missing");
-        requireThat(
-          !role || role === user.role,
-          "Existing account roles are fixed",
-          "conflict",
-        );
+        const roleChanged = role !== undefined && role !== user.role;
+        if (roleChanged) {
+          requireThat(user.role !== "ADMIN" && role !== "ADMIN",
+            "Chỉ được đổi giữa Chuyên viên tuyển dụng và Trưởng nhóm tuyển dụng.", "forbidden");
+          requireThat(user.groupId === null,
+            "Chỉ đổi được vai trò khi tài khoản chưa thuộc nhóm.", "conflict");
+        }
         return tx.user.update({
-          where: { id: userId },
-          data: { fullName },
+          where: { id: userId, ...(roleChanged ? { groupId: null, role: user.role } : {}) },
+          data: { fullName, ...(roleChanged ? { role } : {}) },
           select: safeUser,
         });
       },
@@ -223,6 +402,44 @@ export class OrganizationService {
     );
   }
 
+  async leaveGroup(actor: User) {
+    requireThat(actor.role === "HR_LEAD" || actor.role === "RECRUITER", "Forbidden", "forbidden");
+    const groupId = actor.groupId;
+    if (!groupId) return { ok: true };
+
+    return this.repository.transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "Group" WHERE id=${groupId}::uuid FOR UPDATE`;
+        await this.detachMember(tx, groupId, actor.id, true);
+        return { ok: true };
+      },
+      { isolationLevel: "Serializable" },
+    );
+  }
+
+  private async handoverInterviews(
+    tx: Prisma.TransactionClient, groupId: string, sourceId: string, recipientId: string,
+    limitedTo?: string[],
+  ) {
+    if (sourceId === recipientId || limitedTo?.length === 0) return [];
+    const where = { ...openInterviewsFor(sourceId), application: { jobGroup: { groupId } },
+      ...(limitedTo ? { id: { in: limitedTo } } : {}) };
+    const interviews = await tx.interview.findMany({ where, select: { id: true } });
+    if (!interviews.length) return [];
+    const interviewIds = interviews.map(({ id }) => id);
+    const changed = await tx.interview.updateMany({
+      where: { ...where, id: { in: interviewIds } }, data: { coordinatorId: recipientId },
+    });
+    requireThat(changed.count === interviewIds.length, "Lịch phỏng vấn đã thay đổi. Hãy thử lại.", "conflict");
+    await tx.operation.create({
+      data: {
+        key: `interview-handover:${token()}`, type: "INTERVIEW_HANDOVER", status: "SUCCEEDED",
+        payload: { recipientId, groupId, interviewIds },
+      },
+    });
+    return interviewIds;
+  }
+
   private async detachMember(
     tx: Prisma.TransactionClient,
     groupId: string,
@@ -239,13 +456,7 @@ export class OrganizationService {
       "Only recruiters",
       "forbidden",
     );
-    const [forms, applications, jobs, interviews] = await Promise.all([
-      tx.formMapping.count({
-        where: {
-          jobGroup: { groupId },
-          form: { status: "CONNECTED", googleAccount: { userId } },
-        },
-      }),
+    const [applications, jobs, interviews] = await Promise.all([
       tx.application.count({
         where: {
           ownerId: userId,
@@ -257,17 +468,34 @@ export class OrganizationService {
         where: { ownerId: userId, status: { not: "CLOSED" } },
       }),
       tx.interview.count({
-        where: {
-          organizerId: userId,
-          status: { in: ["PENDING", "SCHEDULED"] },
-        },
+        where: openInterviewsFor(userId),
       }),
     ]);
+    const group = jobs && member.role === "HR_LEAD"
+      ? await tx.group.findUnique({ where: { id: groupId }, select: { leadTransition: true } })
+      : null;
+    const awaitingAppointment = group?.leadTransition &&
+      parse(transitionSchema, group.leadTransition).sourceId === userId;
+    const pending = [
+      applications ? `${applications} hồ sơ đang xử lý` : null,
+      jobs ? `${jobs} vị trí tuyển dụng chưa đóng` : null,
+      interviews ? `${interviews} lịch phỏng vấn chờ xử lý` : null,
+    ].filter(Boolean);
     requireThat(
-      !forms && !applications && !jobs && !interviews,
-      "Cần bàn giao công việc trước khi gỡ thành viên khỏi nhóm.",
+      pending.length === 0,
+      `Thành viên còn ${pending.join(", ")}. ${awaitingAppointment
+        ? "Admin cần hoàn tất Bổ nhiệm trưởng nhóm để chuyển các vị trí thuộc đợt bàn giao trước khi rời nhóm."
+        : "Hãy xử lý trước khi gỡ khỏi nhóm."}`,
       "conflict",
     );
+    const ownedForms = { googleAccount: { userId } };
+    await tx.googleForm.updateMany({
+      where: ownedForms,
+      data: { status: "DISCONNECTED" },
+    });
+    await tx.formMapping.deleteMany({
+      where: { form: ownedForms, jobGroup: { groupId } },
+    });
     await tx.user.update({
       where: { id: userId },
       data: { groupId: null },
@@ -276,8 +504,8 @@ export class OrganizationService {
 
   async handover(actor: User, userId: string, body: unknown) {
     parse(id, userId);
-    const { replacementUserId } = parse(
-      z.object({ replacementUserId: id }),
+    const { replacementUserId, transferJobs } = parse(
+      z.object({ replacementUserId: id, transferJobs: z.boolean().optional() }),
       body,
     );
     requireThat(userId !== replacementUserId, "Select a different recruiter");
@@ -295,7 +523,8 @@ export class OrganizationService {
         });
         requireThat(
           source?.groupId &&
-            source.role === "RECRUITER" &&
+            (source.role === "RECRUITER" ||
+              (source.role === "HR_LEAD" && (actor.role === "ADMIN" || actor.id === source.id))) &&
             (actor.role === "ADMIN" || actor.groupId === source.groupId),
           "Recruiter not found",
           "missing",
@@ -304,10 +533,12 @@ export class OrganizationService {
         requireThat(
           replacement?.groupId === groupId &&
             replacement.status === "ACTIVE" &&
-            replacement.role === "RECRUITER",
-          "Replacement must be an active recruiter in the same group",
+            (replacement.role === "RECRUITER" || replacement.role === "HR_LEAD"),
+          "Người nhận bàn giao phải đang hoạt động, có vai trò phù hợp và thuộc cùng nhóm.",
           "conflict",
         );
+        requireThat(!transferJobs || replacement.role === "HR_LEAD",
+          "Chọn trưởng nhóm đang hoạt động để bàn giao vị trí tuyển dụng.", "conflict");
         const where: Prisma.ApplicationWhereInput = {
           ownerId: userId,
           jobGroup: { groupId },
@@ -331,7 +562,12 @@ export class OrganizationService {
           where,
           data: { ownerId: replacementUserId },
         });
-        if (update.count) {
+        const jobs = transferJobs ? await tx.job.updateMany({
+          where: { ownerId: userId, status: { not: "CLOSED" }, groups: { every: { groupId } } },
+          data: { ownerId: replacementUserId },
+        }) : null;
+        const interviewsTransferred = (await this.handoverInterviews(tx, groupId, userId, replacementUserId)).length;
+        if (update.count || jobs?.count) {
           await tx.operation.create({
             data: {
               key: `handover:${token()}`,
@@ -342,11 +578,13 @@ export class OrganizationService {
                 previousOwnerId: userId,
                 replacementUserId,
                 transferred: update.count,
+                interviewsTransferred,
+                ...(jobs ? { jobsTransferred: jobs.count } : {}),
               },
             },
           });
         }
-        return { transferred: update.count };
+        return { transferred: update.count, ...(jobs ? { jobsTransferred: jobs.count } : {}), interviewsTransferred };
       },
       { isolationLevel: "Serializable" },
     );
@@ -395,6 +633,11 @@ export class OrganizationService {
       "forbidden",
     );
     if (member.role === "HR_LEAD") {
+      const group = await tx.group.findUniqueOrThrow({
+        where: { id: groupId }, select: { leadTransition: true },
+      });
+      requireThat(!group.leadTransition || member.groupId === groupId,
+        "Hãy dùng Bổ nhiệm trưởng nhóm để hoàn tất đợt bàn giao tạm.", "conflict");
       const existingLead = await tx.user.findFirst({
         where: {
           groupId,
@@ -575,7 +818,7 @@ Mật khẩu có hiệu lực 30 phút và chỉ dùng một lần. Sau khi đă
           where: { ownerId: uid, status: { not: "CLOSED" } },
         });
         const interviews = await t.interview.count({
-          where: { organizerId: uid, status: { in: ["PENDING", "SCHEDULED"] } },
+          where: openInterviewsFor(uid),
         });
         requireThat(
           !active && !jobs && !interviews,

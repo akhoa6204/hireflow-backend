@@ -9,6 +9,10 @@ export class GoogleRepository {
     return this.db.googleAccount;
   }
 
+  get group() {
+    return this.db.group;
+  }
+
   get user() {
     return this.db.user;
   }

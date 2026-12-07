@@ -520,7 +520,7 @@ export class InterviewService {
   }
 
   async list(u: User, query: unknown = {}) {
-    requireThat(u.role !== "ADMIN" && u.groupId, "Group required", "forbidden");
+    requireThat(u.role === "ADMIN" || u.groupId, "Group required", "forbidden");
     const { search, includeTotal, month, upcomingOnly, interviewId } = parse(
       z.object({
         interviewId: id.optional(),
@@ -537,7 +537,11 @@ export class InterviewService {
     const pagination = page(query);
     const where: Prisma.InterviewWhereInput = {
       id: interviewId,
-      application: { jobGroup: { groupId: u.groupId } },
+      ...(u.role === "ADMIN" ? {} : { application: { jobGroup: { groupId: u.groupId! } } }),
+      ...(u.role === "RECRUITER" ? { AND: [{ OR: [
+        { application: { ownerId: u.id } },
+        { coordinatorId: u.id },
+      ] }] } : {}),
       ...(upcomingOnly ? { status: { in: ["PENDING", "SCHEDULED"] } } : {}),
     };
     if (search) {
@@ -570,11 +574,14 @@ export class InterviewService {
       where,
       include: {
         attendees: { include: { feedback: true } },
+        coordinator: { select: { fullName: true } },
+        organizer: { select: { fullName: true } },
         application: {
           select: {
             ownerId: true,
             candidate: { select: { fullName: true, normalizedEmail: true } },
             job: { select: { title: true } },
+            jobGroup: { select: { group: { select: { name: true } } } },
           },
         },
       },
@@ -596,6 +603,20 @@ export class InterviewService {
     return { data, meta: { ...pagination, total } };
   }
 
+  private async assertInterviewCoordinator(
+    actor: User, interview: { coordinatorId: string | null; applicationId: string },
+  ) {
+    if (actor.role !== "ADMIN" && actor.groupId && interview.coordinatorId === actor.id) {
+      const application = await this.repository.application.findFirst({
+        where: { id: interview.applicationId, jobGroup: { groupId: actor.groupId } },
+        select: { id: true },
+      });
+      requireThat(application, "Interview not found", "missing");
+      return;
+    }
+    await appAccess(this.repository, actor, interview.applicationId, true);
+  }
+
   async complete(
     u: User,
 
@@ -604,7 +625,7 @@ export class InterviewService {
     const i = await this.repository.interview.findUniqueOrThrow({
       where: { id: iid },
     });
-    await appAccess(this.repository, u, i.applicationId, true);
+    await this.assertInterviewCoordinator(u, i);
     requireThat(
       i.status === "SCHEDULED" && i.startAt <= new Date(),
       "Interview not eligible",
@@ -655,7 +676,7 @@ export class InterviewService {
       where: { id: iid },
       include: { attendees: true },
     });
-    await appAccess(this.repository, u, i.applicationId, true);
+    await this.assertInterviewCoordinator(u, i);
     requireThat(i.status === "COMPLETED", "Complete interview first");
     const { attendeeIds } = parse(
       z.object({ attendeeIds: z.array(id).min(1).max(20) }),

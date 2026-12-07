@@ -50,7 +50,7 @@ export class JobsService {
         ? {}
         : {
             OR: [
-              { ownerId: u.id },
+              { ownerId: u.id, groups: { none: { active: true } } },
               {
                 groups: {
                   some: {
@@ -97,7 +97,7 @@ export class JobsService {
     };
     const rows = this.repository.job.findMany({
       where,
-      include: { groups: true },
+      include: { groups: u.role === "ADMIN" ? true : { where: { groupId: u.groupId ?? "00000000-0000-0000-0000-000000000000" } } },
       skip: (p.page - 1) * p.limit,
       take: p.limit,
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
@@ -122,7 +122,7 @@ export class JobsService {
           ? {}
           : {
               OR: [
-                { ownerId: u.id },
+                { ownerId: u.id, groups: { none: { active: true } } },
                 {
                   groups: {
                     some: {
@@ -147,20 +147,28 @@ export class JobsService {
       },
     });
     requireThat(j, "Job not found", "missing");
-    return j;
+    const sharedAcrossGroups = u.role !== "ADMIN" && Boolean(u.groupId) &&
+      (await this.repository.jobGroup.count({ where: { jobId: jid, active: true, groupId: { not: u.groupId! } } })) > 0;
+    return { ...j, sharedAcrossGroups };
   }
 
-  create(
-    u: User,
-
-    b: any,
-  ) {
-    requireThat(u.groupId, "Group required", "forbidden");
+  async create(u: User, body: unknown) {
+    requireThat(u.role === "ADMIN" || (u.role === "HR_LEAD" && u.groupId), "Group required", "forbidden");
+    const { allocations, ...fields } = parse(dataSchema.extend({
+      allocations: z.array(z.object({ groupId: id, quota: z.number().int().positive() })).max(1, "Mỗi vị trí tuyển dụng chỉ thuộc một nhóm.").optional(),
+    }), body);
+    requireThat(u.role === "ADMIN" || allocations === undefined, "Cannot allocate", "forbidden");
+    const groups = u.role === "ADMIN" ? allocations ?? [] : [{ groupId: u.groupId!, quota: fields.headcount }];
+    const [group] = groups;
+    requireThat(group, "Hãy chọn nhóm phụ trách vị trí tuyển dụng.");
+    requireThat(group.quota <= fields.headcount,
+      "HEADCOUNT_EXCEEDED", "conflict");
     return this.repository.job.create({
       data: {
-        ...parse(dataSchema, b),
+        ...fields,
         ownerId: u.id,
         code: "JOB-" + randomUUID().slice(0, 8).toUpperCase(),
+        groups: { create: groups },
       },
     });
   }
@@ -176,7 +184,7 @@ export class JobsService {
         });
         requireThat(job, "Job not found", "missing");
         requireThat(
-          job.ownerId === actor.id,
+          actor.role === "ADMIN" || job.ownerId === actor.id,
           "Job owner required",
           "forbidden",
         );
@@ -186,6 +194,10 @@ export class JobsService {
           "conflict",
         );
 
+        if (actor.role !== "ADMIN") {
+          const outside = await tx.jobGroup.count({ where: { jobId, active: true, groupId: { not: actor.groupId ?? undefined } } });
+          requireThat(actor.groupId && !outside, "Admin quản lý vị trí dùng chung.", "forbidden");
+        }
         const [applications, mappings] = await Promise.all([
           tx.application.count({ where: { jobId } }),
           tx.formMapping.count({ where: { jobGroup: { jobId } } }),
@@ -223,7 +235,8 @@ export class JobsService {
     return this.repository.transaction(async (t) => {
       await t.$queryRaw`SELECT id FROM "Job" WHERE id=${jid}::uuid FOR UPDATE`;
       const j = await t.job.findUnique({ where: { id: jid } });
-      requireThat(j && j.ownerId === u.id, "Job owner required", "forbidden");
+      requireThat(j, "Job not found", "missing");
+      await this.assertCanManageJob(t, u, j);
       requireThat(
         jobTransitions[j.status].includes(v.to),
         "Invalid job transition",
@@ -250,7 +263,8 @@ export class JobsService {
     return this.repository.transaction(async (t) => {
       await t.$queryRaw`SELECT id FROM "Job" WHERE id=${jid}::uuid FOR UPDATE`;
       const j = await t.job.findUnique({ where: { id: jid } });
-      requireThat(j && j.ownerId === u.id, "Job owner required", "forbidden");
+      requireThat(j, "Job not found", "missing");
+      await this.assertCanManageJob(t, u, j);
       const sum = await t.jobGroup.aggregate({
         where: { jobId: jid, active: true },
         _sum: { quota: true },
@@ -264,13 +278,23 @@ export class JobsService {
     });
   }
 
+  private async assertCanManageJob(tx: Prisma.TransactionClient, actor: User, job: { id: string; ownerId: string }) {
+    if (actor.role === "ADMIN") return;
+    requireThat(actor.role === "HR_LEAD" && actor.groupId, "Group required", "forbidden");
+    const groups = await tx.jobGroup.findMany({ where: { jobId: job.id, active: true }, select: { groupId: true } });
+    requireThat(groups.length
+      ? groups.every(({ groupId }) => groupId === actor.groupId)
+      : job.ownerId === actor.id,
+      "Admin quản lý thông tin và trạng thái chung của vị trí dùng chung hoặc ngoài nhóm.", "forbidden");
+  }
+
   async duplicate(
     u: User,
 
     jid: string,
   ) {
     const j = await this.repository.job.findUnique({ where: { id: jid } });
-    requireThat(j && j.ownerId === u.id, "Job owner required", "forbidden");
+    requireThat(j && (u.role === "ADMIN" || (u.groupId && j.ownerId === u.id)), "Job owner required", "forbidden");
     return this.repository.job.create({
       data: {
         ownerId: u.id,
@@ -281,6 +305,7 @@ export class JobsService {
         skills: j.skills as any,
         level: j.level,
         headcount: j.headcount,
+        ...(u.role === "HR_LEAD" && u.groupId ? { groups: { create: { groupId: u.groupId, quota: j.headcount } } } : {}),
       },
     });
   }
@@ -296,8 +321,9 @@ export class JobsService {
       "Cannot allocate",
       "forbidden",
     );
+    if (await this.repository.jobGroup.count({ where: { jobId, active: true } })) return [];
     return this.repository.group.findMany({
-      where: { jobGroups: { none: { jobId, active: true } } },
+      where: { ...(actor.role === "ADMIN" ? {} : { id: actor.groupId ?? "00000000-0000-0000-0000-000000000000" }), jobGroups: { none: { jobId, active: true } } },
       select: { id: true, name: true },
       orderBy: { name: "asc" },
     });
@@ -323,18 +349,20 @@ export class JobsService {
       await t.$queryRaw`SELECT id FROM "Job" WHERE id=${jid}::uuid FOR UPDATE`;
       const j = await t.job.findUnique({ where: { id: jid } });
       requireThat(
-        j && (u.role === "ADMIN" || j.ownerId === u.id),
+        j && (u.role === "ADMIN" || (u.role === "HR_LEAD" && u.groupId === gid && j.ownerId === u.id)),
         "Cannot allocate",
         "forbidden",
       );
-      if (addOnly) {
-        const existing = await t.jobGroup.findUnique({
-          where: { jobId_groupId: { jobId: jid, groupId: gid } },
-          select: { active: true },
-        });
+      const existing = await t.jobGroup.findUnique({
+        where: { jobId_groupId: { jobId: jid, groupId: gid } },
+        select: { active: true },
+      });
+      requireThat(!addOnly || !existing?.active,
+        "Nhóm đã được phân bổ. Bấm vào số ở cột Chỉ tiêu để cập nhật.", "conflict");
+      if (!existing?.active) {
         requireThat(
-          !existing?.active,
-          "Nhóm đã được phân bổ. Bấm vào số ở cột Chỉ tiêu để cập nhật.",
+          !(await t.jobGroup.count({ where: { jobId: jid, active: true } })),
+          "Vị trí đã có nhóm phụ trách. Hãy gỡ nhóm hiện tại trước khi chọn nhóm khác.",
           "conflict",
         );
       }
@@ -371,7 +399,7 @@ export class JobsService {
         });
         requireThat(allocation, "Allocation not found", "missing");
         requireThat(
-          actor.role === "ADMIN" || allocation.job.ownerId === actor.id,
+          actor.role === "ADMIN" || (actor.groupId === groupId && allocation.job.ownerId === actor.id),
           "Cannot remove allocation",
           "forbidden",
         );
