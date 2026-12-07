@@ -9,7 +9,9 @@ const { IntegrationCheckService } = require("../dist/service/integration-check.s
 
 test("system configuration restricts roles, masks secrets and reloads committed values", async t => {
   assert.equal(new URL(process.env.DATABASE_URL).pathname, "/hireflow_test");
-  const env = { COMPANY_NAME: "Fixture Company", CLOUDINARY_CLOUD_NAME: "fixture-cloud",
+  const env = { GOOGLE_ENABLED: "true", GOOGLE_CLIENT_ID: "fixture-picker-client",
+    GOOGLE_CLIENT_SECRET: "fixture-oauth-secret", GOOGLE_REDIRECT_URI: "http://localhost:3000/api/v1/google/callback",
+    COMPANY_NAME: "Fixture Company", CLOUDINARY_CLOUD_NAME: "fixture-cloud",
     CLOUDINARY_API_KEY: "fixture-key", CLOUDINARY_API_SECRET: "fixture-old-secret" };
   for (const [key, value] of Object.entries(env)) {
     const previous = process.env[key];
@@ -24,7 +26,7 @@ test("system configuration restricts roles, masks secrets and reloads committed 
   const config = app.get(SystemConfigService);
   const http = request(app.getHttpServer());
   t.after(async () => {
-    await db.systemConfig.deleteMany({ where: { key: { in: [...Object.keys(env), "CLOUDINARY_ENABLED", "SYNC_ENABLED", "CALENDAR_SYNC_ENABLED"] } } });
+    await db.systemConfig.deleteMany({ where: { key: { in: [...Object.keys(env), "CLOUDINARY_ENABLED", "SYNC_ENABLED", "CALENDAR_SYNC_ENABLED", "GOOGLE_PICKER_PROJECT_NUMBER", "GOOGLE_PICKER_API_KEY"] } } });
     await app.close();
   });
 
@@ -66,6 +68,22 @@ test("system configuration restricts roles, masks secrets and reloads committed 
   t.mock.method(checks, "test", async (_category, values) => ({
     ok: values.CLOUDINARY_API_SECRET === "fixture-new-secret", message: "Probe result",
   }));
+  const lead = await login("lead1");
+  const recruiter = await login("recruiter1");
+  const pickerPath = "/api/v1/google/drive-picker-config";
+  await http.get(pickerPath).expect(401);
+  await http.get(pickerPath).set(recruiter).expect(403);
+  await http.get(pickerPath).set(lead).expect(200, { enabled: true, picker: null });
+  const pickerValues = { GOOGLE_PICKER_PROJECT_NUMBER: "123456789", GOOGLE_PICKER_API_KEY: "fixture-picker-key" };
+  const pickerRows = (await http.put("/api/v1/system-config/google").set(admin)
+    .send({ values: pickerValues }).expect(200)).body;
+  assert.equal(pickerRows.find(row => row.key === "GOOGLE_PICKER_API_KEY").value, null);
+  const storedPicker = await db.systemConfig.findUniqueOrThrow({ where: { key: "GOOGLE_PICKER_API_KEY" } });
+  assert.match(storedPicker.value, /^v1\./);
+  await http.get(pickerPath).set(lead).expect("Cache-Control", "no-store").expect(200, {
+    enabled: true,
+    picker: { clientId: env.GOOGLE_CLIENT_ID, projectNumber: "123456789", apiKey: "fixture-picker-key" },
+  });
   await http.put("/api/v1/system-config/cloudinary").set(admin)
     .send({ values: { CLOUDINARY_API_SECRET: "fixture-rejected" } }).expect(400);
   assert.equal((await config.snapshot()).CLOUDINARY_API_SECRET, env.CLOUDINARY_API_SECRET);

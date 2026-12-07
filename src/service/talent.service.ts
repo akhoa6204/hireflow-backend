@@ -1,12 +1,62 @@
 import { Prisma, User } from "@prisma/client";
-import { requireThat, appAccess, assigned, id, page, parse, text } from "../common/core";
+import {
+  requireThat,
+  appAccess,
+  assigned,
+  id,
+  page,
+  parse,
+  text,
+} from "../common/core";
 import { z } from "zod";
 import { Injectable } from "@nestjs/common";
+import { addVietnamCalendarMonths } from "../common/retention";
 import { TalentRepository } from "../repo/talent.repository";
 
 @Injectable()
 export class TalentService {
   constructor(private readonly repository: TalentRepository) {}
+
+  async add(actor: User, applicationId: string, body: unknown) {
+    parse(id, applicationId);
+    const { consentEvidence } = parse(
+      z.object({ consentEvidence: text.max(2000).optional() }),
+      body,
+    );
+    return this.repository.transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Application" WHERE id=${applicationId}::uuid FOR UPDATE`;
+      const application = await appAccess(tx, actor, applicationId, true);
+      requireThat(
+        application.status === "REJECTED",
+        "Chỉ có thể lưu hồ sơ đã từ chối.",
+        "conflict",
+      );
+
+      const now = new Date();
+      const existing = await tx.talentEntry.findUnique({
+        where: { applicationId },
+      });
+      if (existing && !existing.revokedAt && existing.expiresAt > now) {
+        return { id: existing.id, expiresAt: existing.expiresAt };
+      }
+
+      const expiresAt = addVietnamCalendarMonths(now, 2);
+      return tx.talentEntry.upsert({
+        where: { applicationId },
+        create: {
+          applicationId,
+          consentEvidence: consentEvidence ?? "",
+          expiresAt,
+        },
+        update: {
+          consentEvidence: consentEvidence ?? "",
+          expiresAt,
+          revokedAt: null,
+        },
+        select: { id: true, expiresAt: true },
+      });
+    });
+  }
 
   async list(
     u: User,
@@ -15,28 +65,74 @@ export class TalentService {
   ) {
     requireThat(u.role !== "ADMIN" && u.groupId, "Group required", "forbidden");
     const p = page(q);
-    const { jobId, skills, level, expiringSoon, includeTotal } = parse(z.object({
-      jobId: id.optional(), skills: z.string().trim().min(1).max(200).optional(),
-      level: z.string().trim().min(1).max(80).optional(),
-      expiringSoon: z.enum(["true", "false"]).optional(), includeTotal: z.enum(["true", "false"]).optional(),
-    }), q);
-    const target = jobId ? await this.repository.jobGroup.findFirst({
-      where: { jobId, groupId: u.groupId, active: true, job: { status: "OPEN" } },
-      include: { job: { select: { skills: true, level: true } } },
-    }) : null;
-    requireThat(!jobId || target, "Open Job in your group not found", "missing");
-    const targetSkills = Array.isArray(target?.job.skills) ? target.job.skills.filter((skill): skill is string => typeof skill === "string") : [];
-    const requestedSkills = skills?.split(",").map(skill => skill.trim()).filter(Boolean) ?? [];
+    const { jobId, skills, level, expiringSoon, includeTotal } = parse(
+      z.object({
+        jobId: id.optional(),
+        skills: z.string().trim().min(1).max(200).optional(),
+        level: z.string().trim().min(1).max(80).optional(),
+        expiringSoon: z.enum(["true", "false"]).optional(),
+        includeTotal: z.enum(["true", "false"]).optional(),
+      }),
+      q,
+    );
+    const target = jobId
+      ? await this.repository.jobGroup.findFirst({
+          where: {
+            jobId,
+            groupId: u.groupId,
+            active: true,
+            job: { status: "OPEN" },
+          },
+          include: { job: { select: { skills: true, level: true } } },
+        })
+      : null;
+    requireThat(
+      !jobId || target,
+      "Open Job in your group not found",
+      "missing",
+    );
+    const targetSkills = Array.isArray(target?.job.skills)
+      ? target.job.skills.filter(
+          (skill): skill is string => typeof skill === "string",
+        )
+      : [];
+    const requestedSkills =
+      skills
+        ?.split(",")
+        .map((skill) => skill.trim())
+        .filter(Boolean) ?? [];
     const now = new Date();
+    const skillMatches =
+      requestedSkills.length || targetSkills.length
+        ? await this.repository.findTalentApplicationIdsBySkills(
+            u.groupId,
+            requestedSkills,
+            targetSkills,
+            now,
+          )
+        : undefined;
     const where: Prisma.TalentEntryWhereInput = {
-      revokedAt: null, expiresAt: { gt: now, ...(expiringSoon === "true" ? { lte: new Date(now.valueOf() + 7 * 86_400_000) } : {}) },
+      revokedAt: null,
+      expiresAt: {
+        gt: now,
+        ...(expiringSoon === "true"
+          ? { lte: new Date(now.valueOf() + 7 * 86_400_000) }
+          : {}),
+      },
       application: {
-        jobGroup: { groupId: u.groupId }, status: "REJECTED", ...(jobId ? { jobId: { not: jobId } } : {}),
-        ...((level || target?.job.level) ? { level: { equals: level || target!.job.level, mode: "insensitive" } } : {}),
-        AND: [
-          ...(requestedSkills.length ? [{ skills: { array_contains: requestedSkills } }] : []),
-          ...(targetSkills.length ? [{ OR: targetSkills.map(skill => ({ skills: { array_contains: [skill] } })) }] : []),
-        ],
+        jobGroup: { groupId: u.groupId },
+        ...(u.role === "RECRUITER" ? { ownerId: u.id } : {}),
+        status: "REJECTED",
+        ...(jobId ? { jobId: { not: jobId } } : {}),
+        ...(level || target?.job.level
+          ? {
+              level: {
+                equals: level || target!.job.level,
+                mode: "insensitive",
+              },
+            }
+          : {}),
+        ...(skillMatches ? { id: { in: skillMatches } } : {}),
       },
     };
     const rows = this.repository.talentEntry.findMany({
@@ -59,58 +155,125 @@ export class TalentService {
       orderBy: [{ expiresAt: "asc" }, { id: "asc" }],
     });
     if (includeTotal !== "true") return rows;
-    const [data, total] = await Promise.all([rows, this.repository.talentEntry.count({ where })]);
+    const [data, total] = await Promise.all([
+      rows,
+      this.repository.talentEntry.count({ where }),
+    ]);
     return { data, meta: { ...p, total } };
   }
 
   async reinvite(actor: User, entryId: string, body: unknown) {
     parse(id, entryId);
-    const input = parse(z.object({ jobGroupId: id, consentEvidence: text.max(2000) }), body);
-    requireThat(actor.role !== "ADMIN" && actor.groupId, "Group required", "forbidden");
-    return this.repository.transaction(async tx => {
-      await tx.$queryRaw`SELECT id FROM "TalentEntry" WHERE id=${entryId}::uuid FOR UPDATE`;
-      const entry = await tx.talentEntry.findFirst({
-        where: { id: entryId, application: { jobGroup: { groupId: actor.groupId! } } },
-        include: { application: { select: { candidateId: true, jobId: true, status: true } } },
-      });
-      requireThat(entry && !entry.revokedAt && entry.expiresAt > new Date() && entry.application.status === "REJECTED", "Eligible talent entry not found", "missing");
-      const allocation = await assigned(tx, actor, input.jobGroupId);
-      await tx.$queryRaw`SELECT id FROM "Job" WHERE id=${allocation.jobId}::uuid FOR UPDATE`;
-      const job = await tx.job.findUniqueOrThrow({ where: { id: allocation.jobId } });
-      requireThat(job.status === "OPEN" && job.id !== entry.application.jobId, "Choose a different open Job", "conflict");
-      const existing = await tx.application.findUnique({
-        where: { candidateId_jobId: { candidateId: entry.application.candidateId, jobId: job.id } },
-        include: { jobGroup: { select: { groupId: true } } },
-      });
-      const sourceKey = `reinvite:${entryId}:${job.id}`;
-      if (existing) {
-        await tx.intake.upsert({
-          where: { sourceKey }, update: {},
-          create: {
-            source: "TALENT_REINVITE", sourceKey, externalRef: entryId, sourceOwnerId: actor.id,
-            sourceGroupId: allocation.groupId, selectedJobGroupId: allocation.id, applicationId: existing.id,
-            status: "DUPLICATE", payload: { consentEvidence: input.consentEvidence },
+    const input = parse(
+      z.object({ jobGroupId: id, consentEvidence: text.max(2000) }),
+      body,
+    );
+    requireThat(
+      actor.role !== "ADMIN" && actor.groupId,
+      "Group required",
+      "forbidden",
+    );
+    return this.repository.transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "TalentEntry" WHERE id=${entryId}::uuid FOR UPDATE`;
+        const entry = await tx.talentEntry.findFirst({
+          where: {
+            id: entryId,
+            application: { jobGroup: { groupId: actor.groupId! }, ...(actor.role === "RECRUITER" ? { ownerId: actor.id } : {}) },
+          },
+          include: {
+            application: {
+              select: { candidateId: true, jobId: true, status: true },
+            },
           },
         });
-        return existing.jobGroup.groupId === actor.groupId
-          ? { status: "DUPLICATE", applicationId: existing.id }
-          : { status: "DUPLICATE" };
-      }
-      requireThat(await tx.application.count({ where: { jobGroupId: allocation.id, status: "HIRED" } }) < allocation.quota, "Quota filled", "conflict");
-      const application = await tx.application.create({
-        data: {
-          candidateId: entry.application.candidateId, jobId: job.id, jobGroupId: allocation.id, ownerId: actor.id,
-          histories: { create: { actorId: actor.id, to: "SCREENING", reason: "Consent-based Talent Pool reinvitation" } },
-          intakes: { create: {
-            source: "TALENT_REINVITE", sourceKey, externalRef: entryId, sourceOwnerId: actor.id,
-            sourceGroupId: allocation.groupId, selectedJobGroupId: allocation.id, status: "IMPORTED",
-            payload: { consentEvidence: input.consentEvidence },
-          } },
-        },
-        select: { id: true },
-      });
-      return { status: "IMPORTED", applicationId: application.id };
-    }, { isolationLevel: "Serializable" });
+        requireThat(
+          entry &&
+            !entry.revokedAt &&
+            entry.expiresAt > new Date() &&
+            entry.application.status === "REJECTED",
+          "Eligible talent entry not found",
+          "missing",
+        );
+        const allocation = await assigned(tx, actor, input.jobGroupId);
+        await tx.$queryRaw`SELECT id FROM "Job" WHERE id=${allocation.jobId}::uuid FOR UPDATE`;
+        const job = await tx.job.findUniqueOrThrow({
+          where: { id: allocation.jobId },
+        });
+        requireThat(
+          job.status === "OPEN" && job.id !== entry.application.jobId,
+          "Choose a different open Job",
+          "conflict",
+        );
+        const existing = await tx.application.findUnique({
+          where: {
+            candidateId_jobId: {
+              candidateId: entry.application.candidateId,
+              jobId: job.id,
+            },
+          },
+          include: { jobGroup: { select: { groupId: true } } },
+        });
+        const sourceKey = `reinvite:${entryId}:${job.id}`;
+        if (existing) {
+          await tx.intake.upsert({
+            where: { sourceKey },
+            update: {},
+            create: {
+              source: "TALENT_REINVITE",
+              sourceKey,
+              externalRef: entryId,
+              sourceOwnerId: actor.id,
+              sourceGroupId: allocation.groupId,
+              selectedJobGroupId: allocation.id,
+              applicationId: existing.id,
+              status: "DUPLICATE",
+              payload: { consentEvidence: input.consentEvidence },
+            },
+          });
+          return existing.jobGroup.groupId === actor.groupId
+            ? { status: "DUPLICATE", applicationId: existing.id }
+            : { status: "DUPLICATE" };
+        }
+        requireThat(
+          (await tx.application.count({
+            where: { jobGroupId: allocation.id, status: "HIRED" },
+          })) < allocation.quota,
+          "Quota filled",
+          "conflict",
+        );
+        const application = await tx.application.create({
+          data: {
+            candidateId: entry.application.candidateId,
+            jobId: job.id,
+            jobGroupId: allocation.id,
+            ownerId: actor.id,
+            histories: {
+              create: {
+                actorId: actor.id,
+                to: "SCREENING",
+                reason: "Consent-based Talent Pool reinvitation",
+              },
+            },
+            intakes: {
+              create: {
+                source: "TALENT_REINVITE",
+                sourceKey,
+                externalRef: entryId,
+                sourceOwnerId: actor.id,
+                sourceGroupId: allocation.groupId,
+                selectedJobGroupId: allocation.id,
+                status: "IMPORTED",
+                payload: { consentEvidence: input.consentEvidence },
+              },
+            },
+          },
+          select: { id: true },
+        });
+        return { status: "IMPORTED", applicationId: application.id };
+      },
+      { isolationLevel: "Serializable" },
+    );
   }
 
   async revoke(
@@ -118,23 +281,46 @@ export class TalentService {
 
     tid: string,
   ) {
-    const t = await this.repository.talentEntry.findUniqueOrThrow({
-      where: { id: tid },
-    });
-    await appAccess(this.repository, u, t.applicationId, true);
-    return this.repository.talentEntry.update({
-      where: { id: tid },
+    parse(id, tid);
+    requireThat(u.groupId, "Group required", "forbidden");
+    const result = await this.repository.talentEntry.updateMany({
+      where: {
+        id: tid,
+        revokedAt: null,
+        expiresAt: { gt: new Date() },
+        application: { status: "REJECTED", jobGroup: { groupId: u.groupId }, ...(u.role === "RECRUITER" ? { ownerId: u.id } : {}) },
+      },
       data: { revokedAt: new Date() },
     });
+    requireThat(
+      result.count > 0,
+      "Hồ sơ không còn trong danh sách tiềm năng của nhóm.",
+      "missing",
+    );
+    return { id: tid };
   }
 
   async report(u: User, query: unknown) {
     requireThat(u.role !== "ADMIN" && u.groupId, "Group required", "forbidden");
-    const { jobId, from, to } = parse(z.object({
-      jobId: id.optional(), from: z.string().datetime().optional(), to: z.string().datetime().optional(),
-    }), query);
-    requireThat(!from || !to || new Date(from) < new Date(to), "Invalid date range");
-    const createdAt = from || to ? { gte: from ? new Date(from) : undefined, lt: to ? new Date(to) : undefined } : undefined;
+    const { jobId, from, to } = parse(
+      z.object({
+        jobId: id.optional(),
+        from: z.string().datetime().optional(),
+        to: z.string().datetime().optional(),
+      }),
+      query,
+    );
+    requireThat(
+      !from || !to || new Date(from) < new Date(to),
+      "Invalid date range",
+    );
+    const createdAt =
+      from || to
+        ? {
+            gte: from ? new Date(from) : undefined,
+            lt: to ? new Date(to) : undefined,
+          }
+        : undefined;
     const where = { jobId, createdAt, jobGroup: { groupId: u.groupId } };
     const [pipeline, owners, groups, sources] = await Promise.all([
       this.repository.application.groupBy({
@@ -157,19 +343,29 @@ export class TalentService {
         },
       }),
       this.repository.intake.groupBy({
-        by: ["source"], where: { status: "IMPORTED", sourceGroupId: u.groupId, application: where },
+        by: ["source"],
+        where: {
+          status: "IMPORTED",
+          sourceGroupId: u.groupId,
+          application: where,
+        },
         _count: { _all: true },
       }),
     ]);
-    const ownerIds = [...new Set(owners.map(owner => owner.ownerId))];
-    const people = ownerIds.length ? await this.repository.user.findMany({
-      where: { id: { in: ownerIds } },
-      select: { id: true, fullName: true },
-    }) : [];
-    const names = new Map(people.map(person => [person.id, person.fullName]));
+    const ownerIds = [...new Set(owners.map((owner) => owner.ownerId))];
+    const people = ownerIds.length
+      ? await this.repository.user.findMany({
+          where: { id: { in: ownerIds } },
+          select: { id: true, fullName: true },
+        })
+      : [];
+    const names = new Map(people.map((person) => [person.id, person.fullName]));
     return {
       pipeline,
-      owners: owners.map(owner => ({ ...owner, ownerName: names.get(owner.ownerId) ?? null })),
+      owners: owners.map((owner) => ({
+        ...owner,
+        ownerName: names.get(owner.ownerId) ?? null,
+      })),
       groups,
       sources,
     };

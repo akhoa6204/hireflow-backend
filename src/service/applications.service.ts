@@ -2,7 +2,15 @@ import { randomUUID } from "crypto";
 import { Injectable, Logger } from "@nestjs/common";
 import { User, AppStatus, Prisma } from "@prisma/client";
 import { z } from "zod";
-import { parse, id, text, page, requireThat, appAccess, assigned } from "../common/core";
+import {
+  parse,
+  id,
+  text,
+  page,
+  requireThat,
+  appAccess,
+  assigned,
+} from "../common/core";
 
 import { ApplicationsRepository } from "../repo/applications.repository";
 import { addVietnamCalendarMonths } from "../common/retention";
@@ -170,31 +178,63 @@ export class IntakeService {
 
 @Injectable()
 export class ApplicationsService {
-  constructor(private readonly repository: ApplicationsRepository, private readonly config?: SystemConfigService) {}
+  constructor(
+    private readonly repository: ApplicationsRepository,
+    private readonly config?: SystemConfigService,
+  ) {}
 
   async create(
     u: User,
     body: unknown,
     cv?: { originalname: string; buffer: Buffer },
   ) {
-    const input = parse(z.object({
-      jobGroupId: id,
-      fullName: z.string().trim().min(1, "Nhập họ tên ứng viên.").max(200),
-      email: z.string().trim().email("Nhập email hợp lệ.").max(254).toLowerCase(),
-      phone: z.string().trim().max(40).optional(),
-      source: z.enum(["ZALO", "FACEBOOK", "MANUAL"]),
-      note: z.string().trim().max(2000).optional(),
-    }), body);
+    const input = parse(
+      z.object({
+        jobGroupId: id,
+        fullName: z.string().trim().min(1, "Nhập họ tên ứng viên.").max(200),
+        email: z
+          .string()
+          .trim()
+          .email("Nhập email hợp lệ.")
+          .max(254)
+          .toLowerCase(),
+        phone: z.string().trim().max(40).optional(),
+        source: z.enum(["ZALO", "FACEBOOK", "MANUAL"]),
+        note: z.string().trim().max(2000).optional(),
+        skills: z
+          .string()
+          .max(10_099)
+          .transform((value) =>
+            value
+              .split(",")
+              .map((skill) => skill.trim())
+              .filter(Boolean),
+          )
+          .pipe(z.array(text.max(100)).max(100))
+          .optional(),
+        level: z.string().trim().max(100).optional(),
+      }),
+      body,
+    );
     const allocation = await assigned(this.repository, u, input.jobGroupId);
-    requireThat(allocation.job.status === "OPEN", "Vị trí tuyển dụng đã đóng.", "conflict");
+    requireThat(
+      allocation.job.status === "OPEN",
+      "Vị trí tuyển dụng đã đóng.",
+      "conflict",
+    );
     const intakeId = randomUUID();
     const config = cv ? await this.config?.snapshot() : undefined;
-    const document = cv && await storeCv(intakeId, cv.originalname, cv.buffer, config);
+    const document =
+      cv && (await storeCv(cv.originalname, cv.buffer, config));
     try {
       return await this.repository.transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM "Job" WHERE id=${allocation.jobId}::uuid FOR UPDATE`;
         const group = await assigned(tx, u, input.jobGroupId);
-        requireThat(group.job.status === "OPEN", "Vị trí tuyển dụng đã đóng.", "conflict");
+        requireThat(
+          group.job.status === "OPEN",
+          "Vị trí tuyển dụng đã đóng.",
+          "conflict",
+        );
         const candidate = await tx.candidate.upsert({
           where: { normalizedEmail: input.email },
           create: {
@@ -206,14 +246,21 @@ export class ApplicationsService {
         });
         requireThat(
           !(await tx.application.findUnique({
-            where: { candidateId_jobId: { candidateId: candidate.id, jobId: group.jobId } },
+            where: {
+              candidateId_jobId: {
+                candidateId: candidate.id,
+                jobId: group.jobId,
+              },
+            },
             select: { id: true },
           })),
           "Email này đã có hồ sơ ứng tuyển cho vị trí đã chọn.",
           "conflict",
         );
         requireThat(
-          await tx.application.count({ where: { jobGroupId: group.id, status: "HIRED" } }) < group.quota,
+          (await tx.application.count({
+            where: { jobGroupId: group.id, status: "HIRED" },
+          })) < group.quota,
           "Nhóm đã tuyển đủ chỉ tiêu cho vị trí này.",
           "conflict",
         );
@@ -224,8 +271,14 @@ export class ApplicationsService {
             jobGroupId: group.id,
             ownerId: u.id,
             status: "SCREENING",
+            skills: input.skills,
+            level: input.level || undefined,
             histories: {
-              create: { to: "SCREENING", actorId: u.id, reason: "Tạo hồ sơ ứng tuyển thủ công" },
+              create: {
+                to: "SCREENING",
+                actorId: u.id,
+                reason: "Tạo hồ sơ ứng tuyển thủ công",
+              },
             },
             intakes: {
               create: {
@@ -240,9 +293,11 @@ export class ApplicationsService {
                 payload: input.note ? { manualNote: input.note } : undefined,
               },
             },
-            documents: document ? {
-              create: { ...document, source: input.source, version: 1 },
-            } : undefined,
+            documents: document
+              ? {
+                  create: { ...document, source: input.source, version: 1 },
+                }
+              : undefined,
           },
           select: { id: true },
         });
@@ -250,7 +305,10 @@ export class ApplicationsService {
     } catch (error) {
       if (document) {
         await removeCv(document.storageKey, config).catch(() => {
-          Logger.warn(`Không thể dọn tệp CV ${document.storageKey}`, ApplicationsService.name);
+          Logger.warn(
+            `Không thể dọn tệp CV ${document.storageKey}`,
+            ApplicationsService.name,
+          );
         });
       }
       throw error;
@@ -263,7 +321,7 @@ export class ApplicationsService {
     q: any,
   ) {
     const p = page(q);
-    requireThat(u.role !== "ADMIN" && u.groupId, "Group required", "forbidden");
+    requireThat(u.role === "ADMIN" || u.groupId, "Group required", "forbidden");
     const { search, includeTotal, ...filters } = parse(
       z.object({
         jobId: id.optional(),
@@ -276,7 +334,8 @@ export class ApplicationsService {
     );
     const where: Prisma.ApplicationWhereInput = {
       ...filters,
-      jobGroup: { groupId: u.groupId },
+      ...(u.role === "ADMIN" ? {} : { jobGroup: { groupId: u.groupId! } }),
+      ...(u.role === "RECRUITER" ? { ownerId: u.id } : {}),
       ...(search
         ? {
             candidate: {
@@ -312,12 +371,17 @@ export class ApplicationsService {
 
     a: string,
   ) {
+    parse(id, a);
     await appAccess(this.repository, u, a);
     const application = await this.repository.application.findUnique({
       where: { id: a },
       include: {
         candidate: true,
         job: true,
+        talent: { select: { id: true, expiresAt: true, revokedAt: true } },
+        jobGroup: { select: { group: { select: {
+          driveBackupEnabledAt: true, driveBackupFolderId: true,
+        } } } },
         documents: {
           select: {
             id: true,
@@ -325,6 +389,11 @@ export class ApplicationsService {
             size: true,
             version: true,
             mimeType: true,
+            createdAt: true,
+            storageKey: true,
+            driveBackupCompletedAt: true,
+            driveBackupDestinationId: true,
+            driveBackupError: true,
           },
         },
         interviews: {
@@ -356,7 +425,7 @@ export class ApplicationsService {
         histories: true,
         proposals: true,
         intakes: {
-          where: { sourceGroupId: u.groupId! },
+          where: { sourceGroupId: u.role === "ADMIN" ? undefined : u.groupId! },
           select: {
             id: true,
             source: true,
@@ -372,7 +441,13 @@ export class ApplicationsService {
     const phone = application.candidate.phone;
     const sharedPhone = phone
       ? (await this.repository.candidate.count({
-          where: { phone, id: { not: application.candidateId } },
+          where: {
+            phone, id: { not: application.candidateId },
+            ...(u.role === "ADMIN" ? {} : { applications: { some: {
+              jobGroup: { groupId: u.groupId! },
+              ...(u.role === "RECRUITER" ? { ownerId: u.id } : {}),
+            } } }),
+          },
         })) > 0
       : false;
     const intakes = application.intakes.map(({ payload, ...intake }) => {
@@ -383,11 +458,34 @@ export class ApplicationsService {
       return {
         ...intake,
         customAnswers: Array.isArray(answers) ? answers : [],
-        manualNote: payload && typeof payload === "object" && !Array.isArray(payload)
-          && typeof payload.manualNote === "string" ? payload.manualNote : undefined,
+        manualNote:
+          payload &&
+          typeof payload === "object" &&
+          !Array.isArray(payload) &&
+          typeof payload.manualNote === "string"
+            ? payload.manualNote
+            : undefined,
       };
     });
-    return { ...application, intakes, sharedPhone };
+    const { documents, jobGroup, ...details } = application;
+    const backup = jobGroup?.group;
+    return { ...details, intakes, sharedPhone, documents: documents.map(({
+      storageKey, createdAt, driveBackupCompletedAt, driveBackupDestinationId, driveBackupError, ...document
+    }) => {
+      const eligible = backup?.driveBackupFolderId && backup.driveBackupEnabledAt &&
+        createdAt >= backup.driveBackupEnabledAt && !storageKey.startsWith("demo-metadata-only/");
+      return {
+        ...document,
+        driveBackup: driveBackupCompletedAt
+          ? { status: "completed", completedAt: driveBackupCompletedAt }
+          : eligible ? {
+            status: driveBackupError && (!driveBackupDestinationId || driveBackupDestinationId === backup.driveBackupFolderId)
+              ? "failed" : "pending",
+            reason: driveBackupError && (!driveBackupDestinationId || driveBackupDestinationId === backup.driveBackupFolderId)
+              ? driveBackupError : undefined,
+          } : { status: "excluded" },
+      };
+    }) };
   }
 
   async profile(
@@ -401,7 +499,7 @@ export class ApplicationsService {
     const { phone, ...profile } = parse(
       z.object({
         skills: z.array(text.max(100)).max(100).optional(),
-        level: text.max(100).optional(),
+        level: text.max(100).nullable().optional(),
         phone: z.string().trim().max(50).optional(),
       }),
       b,
@@ -454,6 +552,31 @@ export class ApplicationsService {
     );
   }
 
+  async addNote(actor: User, applicationId: string, body: unknown) {
+    const { note } = parse(z.object({ note: text.max(2000) }), body);
+    await appAccess(this.repository, actor, applicationId, true);
+    return this.repository.transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Application" WHERE id=${applicationId}::uuid FOR UPDATE`;
+      const application = await tx.application.findUniqueOrThrow({
+        where: { id: applicationId },
+      });
+      requireThat(
+        actor.role === "HR_LEAD" || application.ownerId === actor.id,
+        "Owner required",
+        "forbidden",
+      );
+      return tx.statusHistory.create({
+        data: {
+          applicationId,
+          actorId: actor.id,
+          from: application.status,
+          to: application.status,
+          reason: note,
+        },
+      });
+    });
+  }
+
   async transition(
     u: User,
 
@@ -483,14 +606,11 @@ export class ApplicationsService {
         "Invalid transition",
         "conflict",
       );
-      requireThat(
-        !["OFFER", "REJECTED"].includes(v.to),
-        "Use decision proposal",
-      );
+      requireThat(v.to !== "OFFER", "Use decision proposal");
       if (v.to === "HIRED") {
         requireThat(
-          u.role === "HR_LEAD" && v.reason,
-          "Lead and offer acceptance evidence required",
+          u.role === "HR_LEAD",
+          "Chỉ trưởng nhóm tuyển dụng có thể chuyển hồ sơ sang Đã tuyển.",
           "forbidden",
         );
         requireThat(
@@ -508,7 +628,6 @@ export class ApplicationsService {
           })) > 0,
           "Complete interview first",
         );
-      if (v.to === "WITHDRAWN") requireThat(v.reason, "Reason required");
       return t.application.update({
         where: { id: a },
         data: {
@@ -536,9 +655,8 @@ export class ApplicationsService {
     const x = await appAccess(this.repository, u, a, true);
     const v = parse(
       z.object({
-        proposedStatus: z.enum(["OFFER", "REJECTED"]),
-        reason: text,
-        potential: z.boolean().optional(),
+        proposedStatus: z.literal("OFFER"),
+        reason: text.optional().transform((note) => note ?? ""),
       }),
       b,
     );

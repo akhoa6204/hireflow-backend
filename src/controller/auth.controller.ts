@@ -21,6 +21,16 @@ export class AuthController {
   }
 
   @Public()
+  @Post("auth/password-reset")
+  finishPasswordReset(
+    @Body() body: unknown,
+    @Req() req: any,
+    @Res({ passthrough: true }) res: any,
+  ) {
+    return this.service.finishPasswordReset(body, req, res);
+  }
+
+  @Public()
   @Post("auth/refresh")
   async refresh(
     @Req()
@@ -70,7 +80,11 @@ export class AuthController {
   }
 
   @Post("me/password")
-  changePassword(@Actor() actor: User, @Req() request: { authSessionId: string }, @Body() body: unknown) {
+  changePassword(
+    @Actor() actor: User,
+    @Req() request: { authSessionId: string },
+    @Body() body: unknown,
+  ) {
     return this.service.changePassword(actor, request.authSessionId, body);
   }
 }

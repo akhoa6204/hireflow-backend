@@ -9,6 +9,10 @@ export class JobsRepository {
     return this.db.job;
   }
 
+  get jobGroup() {
+    return this.db.jobGroup;
+  }
+
   get group() {
     return this.db.group;
   }

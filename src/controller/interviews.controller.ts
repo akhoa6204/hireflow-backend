@@ -1,4 +1,12 @@
-import { Controller, Get, Patch, Post, Body, Param, Query } from "@nestjs/common";
+import {
+  Controller,
+  Get,
+  Patch,
+  Post,
+  Body,
+  Param,
+  Query,
+} from "@nestjs/common";
 import { User } from "@prisma/client";
 import { Actor, Public } from "../common/core";
 import { InterviewService } from "../service/interviews.service";
@@ -8,7 +16,11 @@ export class InterviewController {
   constructor(private readonly service: InterviewService) {}
 
   @Patch("interviews/:id")
-  reschedule(@Actor() actor: User, @Param("id") interviewId: string, @Body() body: unknown) {
+  reschedule(
+    @Actor() actor: User,
+    @Param("id") interviewId: string,
+    @Body() body: unknown,
+  ) {
     return this.service.reschedule(actor, interviewId, body);
   }
 

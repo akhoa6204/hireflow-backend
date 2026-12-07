@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { google } from "googleapis";
-import { decrypt } from "../src/common/core";
+import { decrypt, encrypt } from "../src/common/core";
 import { GoogleRepository } from "../src/repo/google.repository";
 import { GoogleService, GoogleServiceHttp } from "../src/service/google.service";
-import type { User } from "@prisma/client";
+import type { GoogleAccount, User } from "@prisma/client";
 
 test("Google OAuth binds PKCE to state and stores tokens from a mocked callback", async (t) => {
   for (const [key, value] of Object.entries({
@@ -46,6 +46,10 @@ test("Google OAuth binds PKCE to state and stores tokens from a mocked callback"
     },
   });
   const authorization = new URL(connect.url);
+  const scopes = authorization.searchParams.get("scope")?.split(" ");
+  assert.ok(scopes?.includes("https://www.googleapis.com/auth/calendar.events.owned"));
+  assert.ok(!scopes?.includes("https://www.googleapis.com/auth/calendar.events"));
+  assert.ok(scopes?.includes("https://www.googleapis.com/auth/gmail.readonly"));
   assert.equal(authorization.origin, "https://accounts.google.com");
   assert.equal(authorization.searchParams.get("code_challenge_method"), "S256");
   assert.equal(authorization.searchParams.get("code_challenge"), createHash("sha256").update(verifier).digest("base64url"));
@@ -68,4 +72,73 @@ test("Google OAuth binds PKCE to state and stores tokens from a mocked callback"
   assert.ok(savedRefreshToken);
   assert.equal(decrypt(savedRefreshToken), "fixture-refresh");
   assert.equal(redirect, "https://app.example.test/profile?google=connected");
+});
+
+
+test("disconnect removes local token material even if Google revocation fails", async (t) => {
+  const previousKey = process.env.TOKEN_ENCRYPTION_KEY;
+  process.env.TOKEN_ENCRYPTION_KEY = "b".repeat(64);
+  t.after(() => {
+    if (previousKey === undefined) delete process.env.TOKEN_ENCRYPTION_KEY;
+    else process.env.TOKEN_ENCRYPTION_KEY = previousKey;
+  });
+
+  const actor = { id: "fixture-user" } as User;
+  const account = {
+    id: "fixture-account",
+    userId: actor.id,
+    status: "CONNECTED",
+    refreshTokenEnc: encrypt("fixture-refresh"),
+    accessTokenEnc: encrypt("fixture-access"),
+  } as GoogleAccount;
+  const writes: unknown[] = [];
+  const revokeCalls: string[] = [];
+  const repository = {
+    googleAccount: {
+      findUnique: async ({ where }: { where: { userId: string } }) => {
+        assert.equal(where.userId, actor.id);
+        return account;
+      },
+      updateMany: async (args: unknown) => {
+        writes.push(args);
+        return { count: 1 };
+      },
+    },
+  } as unknown as GoogleRepository;
+  const googleService = new GoogleService(repository);
+  const client = new google.auth.OAuth2();
+  t.mock.method(googleService, "client", () => client);
+  t.mock.method(client, "revokeToken", async (token: string) => {
+    assert.equal(writes.length, revokeCalls.length + 1);
+    revokeCalls.push(token);
+    throw new Error("Provider unavailable");
+  });
+  const service = new GoogleServiceHttp(repository, googleService);
+
+  assert.deepEqual(await service.disconnect(actor), { revoked: false });
+  assert.deepEqual(revokeCalls, ["fixture-refresh"]);
+  assert.deepEqual(writes[0], {
+    where: {
+      id: account.id,
+      refreshTokenEnc: account.refreshTokenEnc,
+      accessTokenEnc: account.accessTokenEnc,
+    },
+    data: {
+      status: "DISCONNECTED",
+      accessTokenEnc: null,
+      refreshTokenEnc: null,
+      expiresAt: null,
+      scopes: [],
+    },
+  });
+});
+
+test("a stale background account cannot authenticate after disconnect", async () => {
+  const stale = { id: "account", refreshTokenEnc: "stale", status: "CONNECTED" } as GoogleAccount;
+  const repository = {
+    googleAccount: {
+      findUnique: async () => ({ ...stale, status: "DISCONNECTED", refreshTokenEnc: null, user: { status: "ACTIVE" } }),
+    },
+  } as unknown as GoogleRepository;
+  await assert.rejects(new GoogleService(repository).auth(stale), /Google connection unavailable/);
 });

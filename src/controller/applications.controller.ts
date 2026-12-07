@@ -20,7 +20,7 @@ import { ApplicationsService } from "../service/applications.service";
 export class ApplicationsController {
   constructor(private readonly service: ApplicationsService) {}
 
-  @Roles("HR_LEAD", "RECRUITER")
+  @Roles("ADMIN", "HR_LEAD", "RECRUITER")
   @Get("applications")
   list(
     @Actor()
@@ -33,7 +33,9 @@ export class ApplicationsController {
 
   @Roles("HR_LEAD", "RECRUITER")
   @Post("applications")
-  @UseInterceptors(FileInterceptor("cv", { limits: { fileSize: cvLimit, fields: 6 } }))
+  @UseInterceptors(
+    FileInterceptor("cv", { limits: { fileSize: cvLimit, files: 1, fields: 8 } }),
+  )
   create(
     @Actor() u: User,
     @Body() body: unknown,
@@ -75,6 +77,15 @@ export class ApplicationsController {
     b: any,
   ) {
     return this.service.owner(u, a, b);
+  }
+
+  @Post("applications/:id/notes")
+  addNote(
+    @Actor() actor: User,
+    @Param("id") applicationId: string,
+    @Body() body: unknown,
+  ) {
+    return this.service.addNote(actor, applicationId, body);
   }
 
   @Post("applications/:id/transition")

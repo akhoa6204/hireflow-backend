@@ -8,8 +8,21 @@ import { TalentService } from "../service/talent.service";
 export class TalentController {
   constructor(private readonly service: TalentService) {}
 
+  @Post("applications/:id/talent-pool")
+  add(
+    @Actor() actor: User,
+    @Param("id") applicationId: string,
+    @Body() body: unknown,
+  ) {
+    return this.service.add(actor, applicationId, body);
+  }
+
   @Post("talent-pool/:id/reinvite")
-  reinvite(@Actor() actor: User, @Param("id") entryId: string, @Body() body: unknown) {
+  reinvite(
+    @Actor() actor: User,
+    @Param("id") entryId: string,
+    @Body() body: unknown,
+  ) {
     return this.service.reinvite(actor, entryId, body);
   }
 
@@ -23,7 +36,6 @@ export class TalentController {
     return this.service.list(u, q);
   }
 
-  @Roles("HR_LEAD")
   @Post("talent-pool/:id/revoke")
   async revoke(
     @Actor()

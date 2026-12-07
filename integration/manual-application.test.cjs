@@ -8,6 +8,7 @@ const request = require("supertest");
 const { v2: cloud } = require("cloudinary");
 const { SystemConfigService } = require("../dist/service/system-config.service");
 const { inheritedConfig } = require("../dist/common/system-config-registry");
+const { demoDocument } = require("../dist/common/demo-document");
 const { AppModule, configureApp } = require("../dist/main");
 
 test("manual intake records channel, owner, notes and optional CV, and enforces access and deduplication", async (t) => {
@@ -72,20 +73,26 @@ test("manual intake records channel, owner, notes and optional CV, and enforces 
 
   const multipart = () => {
     const call = http.post("/api/v1/applications").set(lead);
-    for (const [key, value] of Object.entries({ ...input, email: emails[1], source: "FACEBOOK", phone: "0900000000" })) call.field(key, value);
+    for (const [key, value] of Object.entries({ ...input, email: emails[1], source: "FACEBOOK", phone: "0900000000", skills: "TypeScript, PostgreSQL", level: "Mid" })) call.field(key, value);
     return call;
   };
   await multipart().attach("cv", Buffer.from("invalid"), "cv.pdf").expect(400);
+  t.mock.method(globalThis, "fetch", async (url) => {
+    assert.equal(url, "https://api.cloudinary.com/v1_1/test-manual-cv/config?settings=true");
+    return Response.json({ settings: { folder_mode: "dynamic" } });
+  });
   t.mock.method(cloud.uploader, "upload_stream", (options, done) => {
     assert.equal(options.type, "authenticated");
     assert.equal(options.cloud_name, config.CLOUDINARY_CLOUD_NAME);
-    return new Writable({ write(_chunk, _encoding, callback) { callback(); }, final(callback) { done(); callback(); } });
+    return new Writable({ write(_chunk, _encoding, callback) { callback(); }, final(callback) { done(undefined, { public_id: options.public_id }); callback(); } });
   });
-  const file = Buffer.from("%PDF-1.7\n%%EOF");
+  const file = demoDocument(1, 1);
   const created = await multipart().attach("cv", file, "cv.pdf").expect(201);
   const withCv = (await http.get("/api/v1/applications/" + created.body.id).set(lead).expect(200)).body;
   assert.equal(withCv.intakes[0].source, "FACEBOOK");
   assert.equal(withCv.candidate.phone, "0900000000");
+  assert.deepEqual(withCv.skills, ["TypeScript", "PostgreSQL"]);
+  assert.equal(withCv.level, "Mid");
   assert.equal(withCv.documents[0].fileName, "cv.pdf");
   const destroy = t.mock.method(cloud.uploader, "destroy", async () => ({ result: "ok" }));
   await multipart().attach("cv", file, "cv.pdf").expect(409);

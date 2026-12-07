@@ -21,7 +21,6 @@ enum JobStatus {
   OPEN
   ON_HOLD
   CLOSED
-  ARCHIVED
 }
 enum AppStatus {
   SCREENING
@@ -106,6 +105,11 @@ enum OperationStatus {
 model Group {
  id String @id @default(uuid()) @db.Uuid
  name String @unique
+ description String? @db.VarChar(240)
+ driveBackupEnabledAt DateTime?
+ driveBackupAccountId String? @db.Uuid
+ driveBackupFolderId String?
+ leadTransition Json?
  users User[]
  jobGroups JobGroup[]
  templates Template[]
@@ -115,6 +119,10 @@ model User {
  email String @unique
  fullName String
  passwordHash String?
+ temporaryPasswordHash String?
+ temporaryPasswordExpiresAt DateTime?
+ passwordResetTokenHash String?
+ passwordResetTokenExpiresAt DateTime?
  role Role
  status UserStatus @default(INVITED)
  groupId String? @db.Uuid
@@ -132,6 +140,7 @@ model User {
  templates Template[]
  intakes Intake[]
  interviews Interview[]
+ coordinatedInterviews Interview[] @relation("InterviewCoordinator")
  createdAt DateTime @default(now())
  updatedAt DateTime @updatedAt
  @@index([groupId,role,status])
@@ -320,6 +329,11 @@ model Document {
  size Int
  sha256 String
  version Int
+ driveBackupFileId String?
+ driveBackupCompletedAt DateTime?
+ driveBackupRetryAt DateTime?
+ driveBackupDestinationId String?
+ driveBackupError String?
  source Source
  createdAt DateTime @default(now())
  @@unique([applicationId,sha256])
@@ -357,6 +371,8 @@ model Interview {
  application Application @relation(fields:[applicationId],references:[id])
  organizerId String @db.Uuid
  organizer User @relation(fields:[organizerId],references:[id])
+ coordinatorId String? @db.Uuid
+ coordinator User? @relation("InterviewCoordinator", fields:[coordinatorId],references:[id],onDelete:SetNull)
  googleAccountId String @db.Uuid
  googleAccount GoogleAccount @relation(fields:[googleAccountId],references:[id])
  calendarId String
@@ -370,6 +386,7 @@ model Interview {
  status InterviewStatus @default(PENDING)
  attendees Attendee[]
  @@unique([googleAccountId,calendarId,eventId])
+ @@index([coordinatorId,status])
 }
 model Attendee {
  id String @id @default(uuid()) @db.Uuid

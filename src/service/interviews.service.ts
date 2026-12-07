@@ -16,6 +16,7 @@ import {
   hash,
   page,
 } from "../common/core";
+import { escapeHtml, hiringCompanyName } from "../common/candidate-mail";
 import { SystemConfigService } from "./system-config.service";
 import { inheritedConfig } from "../common/system-config-registry";
 import { GoogleService } from "../module/google";
@@ -33,8 +34,9 @@ export class CalendarSync {
   @Cron("*/2 * * * *")
   async sync() {
     if (this.busy) return;
-    const values = await this.config?.snapshot() ?? inheritedConfig();
-    if (this.busy || !values.GOOGLE_ENABLED || !values.CALENDAR_SYNC_ENABLED) return;
+    const values = (await this.config?.snapshot()) ?? inheritedConfig();
+    if (this.busy || !values.GOOGLE_ENABLED || !values.CALENDAR_SYNC_ENABLED)
+      return;
     this.busy = true;
     try {
       const interviews = await this.repository.interview.findMany({
@@ -106,6 +108,7 @@ export class InterviewService {
   constructor(
     private readonly repository: InterviewsRepository,
     private g: GoogleService,
+    private readonly config?: SystemConfigService,
   ) {}
 
   async schedule(
@@ -124,6 +127,13 @@ export class InterviewService {
         timezone: text.max(100),
         mode: z.enum(["ONLINE", "OFFLINE"]),
         location: text.optional(),
+        candidateNote: z.string().trim().max(2000).optional(),
+        templateId: id.optional(),
+        invitationSubject: text
+          .max(300)
+          .refine((value) => !/[\r\n]/.test(value))
+          .optional(),
+        invitationBody: text.optional(),
         interviewerEmails: z.array(email).min(1).max(20),
       }),
       b,
@@ -137,9 +147,60 @@ export class InterviewService {
     const ga = await this.g.own(u);
     const auth = await this.g.auth(ga);
     const attendees = [...new Set(v.interviewerEmails)];
-    requireThat(!attendees.includes(a.candidate.normalizedEmail), "Interviewer must be distinct from candidate");
+    requireThat(
+      !attendees.includes(a.candidate.normalizedEmail),
+      "Interviewer must be distinct from candidate",
+    );
     const organizerEmail = ga.email.toLowerCase();
-    const guestInterviewers = attendees.filter(address => address !== organizerEmail);
+    const guestInterviewers = attendees.filter(
+      (address) => address !== organizerEmail,
+    );
+    const template = v.templateId
+      ? await this.repository.template.findFirst({
+          where: {
+            id: v.templateId,
+            OR: [
+              { scope: "PERSONAL", creatorId: u.id },
+              ...(u.groupId
+                ? [{ scope: "GROUP" as const, groupId: u.groupId }]
+                : []),
+            ],
+          },
+        })
+      : null;
+    requireThat(!v.templateId || template, "Template not found", "missing");
+    const templateVars: Record<string, string> = {
+      candidateName: a.candidate.fullName,
+      jobTitle: a.job.title,
+      companyName: hiringCompanyName(await this.config?.snapshot()),
+      recruiterName: u.fullName,
+      interviewTime: new Intl.DateTimeFormat("vi-VN", {
+        dateStyle: "full",
+        timeStyle: "short",
+        timeZone: v.timezone,
+      }).format(new Date(v.startAt)),
+      interviewLocation:
+        v.mode === "ONLINE"
+          ? "Đường dẫn Google Meet trong lời mời lịch"
+          : v.location!,
+    };
+    const render = (value: string) =>
+      value.replace(/\{\{(\w+)\}\}/g, (_, key: string) => {
+        requireThat(
+          templateVars[key] !== undefined,
+          "Missing template variable: " + key,
+        );
+        return templateVars[key];
+      });
+    const rawSubject =
+      v.invitationSubject ?? template?.subject ?? `Phỏng vấn – ${a.job.title}`;
+    const rawBody = v.invitationBody ?? template?.body ?? "";
+    requireThat(
+      !/\{\{meetingLink\}\}/.test(rawSubject + rawBody),
+      "Không dùng {{meetingLink}} trong lời mời lịch; đường dẫn Google Meet nằm trong thông tin sự kiện.",
+    );
+    const invitationSubject = render(rawSubject);
+    const invitationBody = render(rawBody);
     const i = await this.repository.interview.create({
       data: {
         applicationId: aid,
@@ -154,7 +215,13 @@ export class InterviewService {
         attendees: {
           create: [
             { email: a.candidate.normalizedEmail, type: "CANDIDATE" },
-            { email: ga.email, type: attendees.includes(organizerEmail) ? "INTERVIEWER" : "ORGANIZER", response: "ACCEPTED" },
+            {
+              email: ga.email,
+              type: attendees.includes(organizerEmail)
+                ? "INTERVIEWER"
+                : "ORGANIZER",
+              response: "ACCEPTED",
+            },
             ...guestInterviewers.map((email) => ({
               email,
               type: "INTERVIEWER" as const,
@@ -171,7 +238,18 @@ export class InterviewService {
         sendUpdates: "all",
         requestBody: {
           id: i.id.replace(/-/g, ""),
-          summary: `Interview – ${a.job.title}`,
+          summary: invitationSubject,
+          description: [
+            invitationBody &&
+              escapeHtml(invitationBody).replace(/\r?\n/g, "<br>"),
+            v.candidateNote &&
+              escapeHtml(v.candidateNote).replace(/\r?\n/g, "<br>"),
+            !/phản hồi Có, Không hoặc Có thể/i.test(invitationBody) &&
+              "Bạn vui lòng chọn Có, Không hoặc Có thể trên lời mời lịch để phản hồi.",
+            "Nếu cần đổi lịch, bạn có thể đề xuất thời gian mới trên lịch hoặc liên hệ người tổ chức.",
+          ]
+            .filter(Boolean)
+            .join("<br><br>"),
           start: { dateTime: v.startAt, timeZone: v.timezone },
           end: { dateTime: v.endAt, timeZone: v.timezone },
           location: v.location,
@@ -208,119 +286,279 @@ export class InterviewService {
 
   async reschedule(actor: User, interviewId: string, body: unknown) {
     parse(id, interviewId);
-    const input = parse(z.object({
-      startAt: z.string().datetime(), endAt: z.string().datetime(),
-      timezone: text.max(100).optional(), mode: z.enum(["ONLINE", "OFFLINE"]),
-      location: text.max(300).optional(), interviewerEmails: z.array(email).min(1).max(20).optional(),
-      attendeesOnly: z.literal(true).optional(),
-    }), body);
+    const input = parse(
+      z.object({
+        startAt: z.string().datetime(),
+        endAt: z.string().datetime(),
+        timezone: text.max(100).optional(),
+        mode: z.enum(["ONLINE", "OFFLINE"]),
+        location: text.max(300).optional(),
+        interviewerEmails: z.array(email).min(1).max(20).optional(),
+        attendeesOnly: z.literal(true).optional(),
+      }),
+      body,
+    );
     const startAt = new Date(input.startAt);
     const endAt = new Date(input.endAt);
-    requireThat(startAt > new Date() && endAt > startAt, "Invalid interview dates");
+    requireThat(
+      startAt > new Date() && endAt > startAt,
+      "Invalid interview dates",
+    );
     requireThat(input.mode === "ONLINE" || input.location, "Location required");
     const interview = await this.repository.interview.findUnique({
-      where: { id: interviewId }, include: { googleAccount: true, attendees: true },
+      where: { id: interviewId },
+      include: { googleAccount: true, attendees: true },
     });
     requireThat(interview, "Interview not found", "missing");
-    const application = await appAccess(this.repository, actor, interview.applicationId, true);
-    requireThat(interview.organizerId === actor.id, "Calendar organizer required", "forbidden");
-    requireThat(interview.status === "SCHEDULED" && interview.eventId, "Scheduled Calendar event required", "conflict");
-    if (input.attendeesOnly) requireThat(
-      input.interviewerEmails && startAt.getTime() === interview.startAt.getTime() &&
-      endAt.getTime() === interview.endAt.getTime() && input.mode === interview.mode &&
-      (input.location ?? null) === interview.location,
-      "Lịch đã thay đổi. Hãy mở lại chi tiết trước khi sửa người phỏng vấn.",
+    const application = await appAccess(
+      this.repository,
+      actor,
+      interview.applicationId,
+      true,
+    );
+    requireThat(
+      interview.organizerId === actor.id,
+      "Calendar organizer required",
+      "forbidden",
+    );
+    requireThat(
+      interview.status === "SCHEDULED" && interview.eventId,
+      "Scheduled Calendar event required",
       "conflict",
     );
-    const interviewers = [...new Set(input.interviewerEmails ?? interview.attendees
-      .filter(attendee => attendee.type === "INTERVIEWER").map(attendee => attendee.email))];
+    if (input.attendeesOnly)
+      requireThat(
+        input.interviewerEmails &&
+          startAt.getTime() === interview.startAt.getTime() &&
+          endAt.getTime() === interview.endAt.getTime() &&
+          input.mode === interview.mode &&
+          (input.location ?? null) === interview.location,
+        "Lịch đã thay đổi. Hãy mở lại chi tiết trước khi sửa người phỏng vấn.",
+        "conflict",
+      );
+    const interviewers = [
+      ...new Set(
+        input.interviewerEmails ??
+          interview.attendees
+            .filter((attendee) => attendee.type === "INTERVIEWER")
+            .map((attendee) => attendee.email),
+      ),
+    ];
     const candidateEmail = application.candidate.normalizedEmail;
     requireThat(!interviewers.includes(candidateEmail), "Invalid interviewers");
     const organizerEmail = interview.googleAccount.email.toLowerCase();
-    const guestInterviewers = interviewers.filter(address => address !== organizerEmail);
+    const guestInterviewers = interviewers.filter(
+      (address) => address !== organizerEmail,
+    );
     const timezone = input.timezone ?? interview.timezone;
-    try { new Intl.DateTimeFormat("en", { timeZone: timezone }); } catch { requireThat(false, "Invalid timezone"); }
-    const api = google.calendar({ version: "v3", auth: await this.g.auth(interview.googleAccount) });
-    const currentEvent = input.attendeesOnly ? (await api.events.get({
-      calendarId: interview.calendarId, eventId: interview.eventId,
-    })).data : undefined;
-    const existingGuests = new Map(currentEvent?.attendees?.map(guest => [guest.email?.toLowerCase(), guest]));
-    const attendees = [candidateEmail, ...guestInterviewers].map(address => {
+    try {
+      new Intl.DateTimeFormat("en", { timeZone: timezone });
+    } catch {
+      requireThat(false, "Invalid timezone");
+    }
+    const api = google.calendar({
+      version: "v3",
+      auth: await this.g.auth(interview.googleAccount),
+    });
+    const currentEvent = input.attendeesOnly
+      ? (
+          await api.events.get({
+            calendarId: interview.calendarId,
+            eventId: interview.eventId,
+          })
+        ).data
+      : undefined;
+    const existingGuests = new Map(
+      currentEvent?.attendees?.map((guest) => [
+        guest.email?.toLowerCase(),
+        guest,
+      ]),
+    );
+    const attendees = [candidateEmail, ...guestInterviewers].map((address) => {
       const existing = existingGuests.get(address.toLowerCase());
-      return existing ? { email: address, responseStatus: existing.responseStatus, optional: existing.optional,
-        comment: existing.comment, additionalGuests: existing.additionalGuests } : { email: address };
+      return existing
+        ? {
+            email: address,
+            responseStatus: existing.responseStatus,
+            optional: existing.optional,
+            comment: existing.comment,
+            additionalGuests: existing.additionalGuests,
+          }
+        : { email: address };
     });
     const operationId = randomUUID();
-    await this.repository.transaction(async tx => {
+    await this.repository.transaction(async (tx) => {
       const reserved = await tx.interview.updateMany({
-        where: { id: interviewId, status: "SCHEDULED", startAt: interview.startAt, endAt: interview.endAt },
+        where: {
+          id: interviewId,
+          status: "SCHEDULED",
+          startAt: interview.startAt,
+          endAt: interview.endAt,
+        },
         data: { status: "PENDING" },
       });
-      requireThat(reserved.count, "Interview changed; reload before rescheduling", "conflict");
+      requireThat(
+        reserved.count,
+        "Interview changed; reload before rescheduling",
+        "conflict",
+      );
       await tx.operation.create({
-        data: { id: operationId, key: `reschedule:${operationId}`, type: "CALENDAR_RESCHEDULE",
-          status: "RUNNING", payload: { actorId: actor.id, interviewId, startAt: input.startAt, endAt: input.endAt } },
+        data: {
+          id: operationId,
+          key: `reschedule:${operationId}`,
+          type: "CALENDAR_RESCHEDULE",
+          status: "RUNNING",
+          payload: {
+            actorId: actor.id,
+            interviewId,
+            startAt: input.startAt,
+            endAt: input.endAt,
+          },
+        },
       });
     });
     try {
-      const response = await api.events.patch({
-        calendarId: interview.calendarId, eventId: interview.eventId, conferenceDataVersion: 1, sendUpdates: "all",
-        requestBody: input.attendeesOnly ? { attendees } : {
-          start: { dateTime: input.startAt, timeZone: timezone }, end: { dateTime: input.endAt, timeZone: timezone },
-          location: input.mode === "OFFLINE" ? input.location : "",
-          attendees,
-          ...(input.mode === "ONLINE" && interview.mode !== "ONLINE"
-            ? { conferenceData: { createRequest: { requestId: operationId, conferenceSolutionKey: { type: "hangoutsMeet" } } } }
-            : input.mode === "OFFLINE" ? { conferenceData: null as unknown as calendar_v3.Schema$ConferenceData } : {}),
+      const response = await api.events.patch(
+        {
+          calendarId: interview.calendarId,
+          eventId: interview.eventId,
+          conferenceDataVersion: 1,
+          sendUpdates: "all",
+          requestBody: input.attendeesOnly
+            ? { attendees }
+            : {
+                start: { dateTime: input.startAt, timeZone: timezone },
+                end: { dateTime: input.endAt, timeZone: timezone },
+                location: input.mode === "OFFLINE" ? input.location : "",
+                attendees,
+                ...(input.mode === "ONLINE" && interview.mode !== "ONLINE"
+                  ? {
+                      conferenceData: {
+                        createRequest: {
+                          requestId: operationId,
+                          conferenceSolutionKey: { type: "hangoutsMeet" },
+                        },
+                      },
+                    }
+                  : input.mode === "OFFLINE"
+                    ? {
+                        conferenceData:
+                          null as unknown as calendar_v3.Schema$ConferenceData,
+                      }
+                    : {}),
+              },
         },
-      }, currentEvent?.etag ? { headers: { "If-Match": currentEvent.etag } } : undefined);
-      return await this.repository.transaction(async tx => {
-        await tx.attendee.deleteMany({ where: { interviewId, type: "INTERVIEWER", email: { notIn: [...interviewers, organizerEmail] } } });
-        await tx.attendee.updateMany({
-          where: { interviewId, email: { equals: organizerEmail, mode: "insensitive" } },
-          data: { type: interviewers.includes(organizerEmail) ? "INTERVIEWER" : "ORGANIZER" },
+        currentEvent?.etag
+          ? { headers: { "If-Match": currentEvent.etag } }
+          : undefined,
+      );
+      return await this.repository.transaction(async (tx) => {
+        await tx.attendee.deleteMany({
+          where: {
+            interviewId,
+            type: "INTERVIEWER",
+            email: { notIn: [...interviewers, organizerEmail] },
+          },
         });
-        await tx.attendee.createMany({ data: guestInterviewers.map(address => ({ interviewId, email: address, type: "INTERVIEWER" as const })), skipDuplicates: true });
+        await tx.attendee.updateMany({
+          where: {
+            interviewId,
+            email: { equals: organizerEmail, mode: "insensitive" },
+          },
+          data: {
+            type: interviewers.includes(organizerEmail)
+              ? "INTERVIEWER"
+              : "ORGANIZER",
+          },
+        });
+        await tx.attendee.createMany({
+          data: guestInterviewers.map((address) => ({
+            interviewId,
+            email: address,
+            type: "INTERVIEWER" as const,
+          })),
+          skipDuplicates: true,
+        });
         await tx.interview.update({
           where: { id: interviewId },
           data: {
-            status: "SCHEDULED", startAt, endAt, timezone, mode: input.mode,
+            status: "SCHEDULED",
+            startAt,
+            endAt,
+            timezone,
+            mode: input.mode,
             location: input.mode === "OFFLINE" ? input.location : null,
-            meetLink: input.mode === "ONLINE" ? response.data.hangoutLink ?? (interview.mode === "ONLINE" ? interview.meetLink : null) : null,
+            meetLink:
+              input.mode === "ONLINE"
+                ? (response.data.hangoutLink ??
+                  (interview.mode === "ONLINE" ? interview.meetLink : null))
+                : null,
           },
         });
-        await tx.operation.update({ where: { id: operationId }, data: { status: "SUCCEEDED" } });
+        await tx.operation.update({
+          where: { id: operationId },
+          data: { status: "SUCCEEDED" },
+        });
         return { operationId, status: "SUCCEEDED" };
       });
     } catch {
-      await this.repository.transaction(async tx => {
-        await tx.interview.update({ where: { id: interviewId }, data: { status: "ERROR" } });
-        await tx.operation.update({ where: { id: operationId }, data: { status: "UNKNOWN", lastError: "RESCHEDULE_RECONCILIATION_REQUIRED" } });
+      await this.repository.transaction(async (tx) => {
+        await tx.interview.update({
+          where: { id: interviewId },
+          data: { status: "ERROR" },
+        });
+        await tx.operation.update({
+          where: { id: operationId },
+          data: {
+            status: "UNKNOWN",
+            lastError: "RESCHEDULE_RECONCILIATION_REQUIRED",
+          },
+        });
       });
       return { operationId, status: "UNKNOWN" };
     }
   }
 
   async list(u: User, query: unknown = {}) {
-    requireThat(u.role !== "ADMIN" && u.groupId, "Group required", "forbidden");
-    const { search, includeTotal, month, upcomingOnly, interviewId } = parse(z.object({
-      interviewId: id.optional(),
-      search: z.string().trim().min(1).max(120).optional(),
-      includeTotal: z.literal("true").optional(),
-      upcomingOnly: z.literal("true").optional(),
-      month: z.string().regex(/^(20\d{2})-(0[1-9]|1[0-2])$/).optional(),
-    }), query);
+    requireThat(u.role === "ADMIN" || u.groupId, "Group required", "forbidden");
+    const { search, includeTotal, month, upcomingOnly, interviewId } = parse(
+      z.object({
+        interviewId: id.optional(),
+        search: z.string().trim().min(1).max(120).optional(),
+        includeTotal: z.literal("true").optional(),
+        upcomingOnly: z.literal("true").optional(),
+        month: z
+          .string()
+          .regex(/^(20\d{2})-(0[1-9]|1[0-2])$/)
+          .optional(),
+      }),
+      query,
+    );
     const pagination = page(query);
     const where: Prisma.InterviewWhereInput = {
       id: interviewId,
-      application: { jobGroup: { groupId: u.groupId } },
+      ...(u.role === "ADMIN" ? {} : { application: { jobGroup: { groupId: u.groupId! } } }),
+      ...(u.role === "RECRUITER" ? { AND: [{ OR: [
+        { application: { ownerId: u.id } },
+        { coordinatorId: u.id },
+      ] }] } : {}),
       ...(upcomingOnly ? { status: { in: ["PENDING", "SCHEDULED"] } } : {}),
     };
     if (search) {
       const contains = { contains: search, mode: "insensitive" as const };
       where.OR = [
-        { application: { candidate: { OR: [{ fullName: contains }, { normalizedEmail: contains }] } } },
-        { application: { job: { OR: [{ title: contains }, { code: contains }] } } },
+        {
+          application: {
+            candidate: {
+              OR: [{ fullName: contains }, { normalizedEmail: contains }],
+            },
+          },
+        },
+        {
+          application: {
+            job: { OR: [{ title: contains }, { code: contains }] },
+          },
+        },
         { attendees: { some: { email: contains } } },
       ];
     }
@@ -336,19 +574,47 @@ export class InterviewService {
       where,
       include: {
         attendees: { include: { feedback: true } },
-        application: { select: {
-          ownerId: true,
-          candidate: { select: { fullName: true, normalizedEmail: true } },
-          job: { select: { title: true } },
-        } },
+        coordinator: { select: { fullName: true } },
+        organizer: { select: { fullName: true } },
+        application: {
+          select: {
+            ownerId: true,
+            candidate: { select: { fullName: true, normalizedEmail: true } },
+            job: { select: { title: true } },
+            jobGroup: { select: { group: { select: { name: true } } } },
+          },
+        },
       },
-      ...(includeTotal ? { skip: (pagination.page - 1) * pagination.limit, take: pagination.limit }
-        : month ? {} : { take: 100 }),
+      ...(includeTotal
+        ? {
+            skip: (pagination.page - 1) * pagination.limit,
+            take: pagination.limit,
+          }
+        : month
+          ? {}
+          : { take: 100 }),
       orderBy: [{ startAt: month ? "asc" : "desc" }, { id: "asc" }],
     });
     if (!includeTotal) return rows;
-    const [data, total] = await Promise.all([rows, this.repository.interview.count({ where })]);
+    const [data, total] = await Promise.all([
+      rows,
+      this.repository.interview.count({ where }),
+    ]);
     return { data, meta: { ...pagination, total } };
+  }
+
+  private async assertInterviewCoordinator(
+    actor: User, interview: { coordinatorId: string | null; applicationId: string },
+  ) {
+    if (actor.role !== "ADMIN" && actor.groupId && interview.coordinatorId === actor.id) {
+      const application = await this.repository.application.findFirst({
+        where: { id: interview.applicationId, jobGroup: { groupId: actor.groupId } },
+        select: { id: true },
+      });
+      requireThat(application, "Interview not found", "missing");
+      return;
+    }
+    await appAccess(this.repository, actor, interview.applicationId, true);
   }
 
   async complete(
@@ -359,7 +625,7 @@ export class InterviewService {
     const i = await this.repository.interview.findUniqueOrThrow({
       where: { id: iid },
     });
-    await appAccess(this.repository, u, i.applicationId, true);
+    await this.assertInterviewCoordinator(u, i);
     requireThat(
       i.status === "SCHEDULED" && i.startAt <= new Date(),
       "Interview not eligible",
@@ -410,7 +676,7 @@ export class InterviewService {
       where: { id: iid },
       include: { attendees: true },
     });
-    await appAccess(this.repository, u, i.applicationId, true);
+    await this.assertInterviewCoordinator(u, i);
     requireThat(i.status === "COMPLETED", "Complete interview first");
     const { attendeeIds } = parse(
       z.object({ attendeeIds: z.array(id).min(1).max(20) }),

@@ -6,6 +6,7 @@ const { Test } = require("@nestjs/testing");
 const request = require("supertest");
 const bcrypt = require("bcryptjs");
 const { AppModule, configureApp } = require("../dist/main");
+const { SourcesServiceHttp } = require("../dist/service/communication.service");
 
 assert.equal(new URL(process.env.DATABASE_URL).pathname, "/hireflow_test");
 assert.equal(process.env.NODE_ENV, "test");
@@ -56,15 +57,25 @@ test("all 13 seeded accounts can log in and receive the correct role and group",
   assert.equal((await get("lead2", "/me")).body.groupId, (await get("recruiter10", "/me")).body.groupId);
   await login("admin", "wrong").expect(401);
   const document = await db.document.findFirstOrThrow();
-  await get("admin", "/documents/" + document.id + "/download").expect(403);
+  await get("admin", "/documents/" + document.id + "/download").expect(200);
+  const own = await db.application.findFirstOrThrow({ where: { ownerId: ids.get("recruiter1") } });
+  const adminApps = (await get("admin", "/applications").expect(200)).body;
+  assert.ok(new Set(adminApps.map((application) => application.ownerId)).size > 1);
+  const recruiterApps = (await get("recruiter1", "/applications?limit=100").expect(200)).body;
+  assert.ok(recruiterApps.length > 0 && recruiterApps.every((application) => application.ownerId === ids.get("recruiter1")));
+  await get("lead1", "/applications/" + own.id).expect(200);
+  await get("recruiter2", "/applications/" + own.id).expect(404);
+  await get("admin", "/forms/team").expect(200);
+  await get("admin", "/inbox/messages").expect(403);
 });
 
-test("user profile updates cannot change an existing role", async () => {
+test("role edits reject administrator escalation and members of an existing group", async () => {
   const user = await db.user.findUniqueOrThrow({ where: { id: ids.get("recruiter1") } });
   const edit = (identity, body) => http.patch("/api/v1/users/" + user.id)
     .set("Authorization", "Bearer " + tokens.get(identity)).send(body);
   await edit("recruiter1", { fullName: user.fullName }).expect(403);
-  await edit("admin", { fullName: user.fullName, role: "ADMIN" }).expect(409);
+  await edit("admin", { fullName: user.fullName, role: "ADMIN" }).expect(403)
+  await edit("admin", { fullName: user.fullName, role: "HR_LEAD" }).expect(409);
   const updated = await edit("admin", { fullName: user.fullName }).expect(200);
   assert.equal(updated.body.role, "RECRUITER");
   assert.equal((await db.user.findUniqueOrThrow({ where: { id: user.id } })).role, "RECRUITER");
@@ -84,6 +95,7 @@ test("refresh rotates the cookie and logout revokes the current access session",
 });
 
 test("admin and cross-group resources are denied and private Form and mailbox ownership is enforced", async () => {
+  await get("recruiter1", "/applications/new").expect(400);
   await http.get("/api/v1/jobs").expect(401);
   await get("recruiter1", "/reports/accounts").expect(403);
   await get("recruiter1", "/users/" + ids.get("recruiter2")).expect(403);
@@ -172,11 +184,11 @@ test("over-allocation, cross-group membership and cross-owner stage updates fail
   const available = await get("lead1", availablePath).expect(200);
   const activeGroupIds = job.groups.filter(group => group.active).map(group => group.groupId);
   const expectedGroups = await db.group.findMany({
-    where: { id: { notIn: activeGroupIds } },
+    where: { id: { equals: first.groupId, notIn: activeGroupIds } },
     select: { id: true, name: true },
     orderBy: { name: "asc" },
   });
-  assert.deepEqual(available.body, expectedGroups);
+  assert.deepEqual(available.body, activeGroupIds.length ? [] : expectedGroups);
   await get("lead2", availablePath).expect(403);
   await http.put("/api/v1/jobs/" + job.id + "/groups/" + first.groupId)
     .set("Authorization", "Bearer " + tokens.get("lead1")).send({ quota: 1, addOnly: true }).expect(409);
@@ -185,7 +197,7 @@ test("over-allocation, cross-group membership and cross-owner stage updates fail
   await http.put("/api/v1/groups/" + first.groupId + "/members/" + ids.get("recruiter6"))
     .set("Authorization", "Bearer " + tokens.get("lead1")).expect(409);
   const app = await db.application.findFirstOrThrow({ where: { ownerId: ids.get("recruiter1"), status: "SCREENING" } });
-  await post("recruiter2", "/applications/" + app.id + "/transition").send({ to: "INTERVIEW" }).expect(403);
+  await post("recruiter2", "/applications/" + app.id + "/transition").send({ to: "INTERVIEW" }).expect(404);
 });
 
 test("template data returned to a recruiter consists of Group and own Personal templates only", async () => {
@@ -254,7 +266,7 @@ test("concurrent hires contend for one remaining group seat without closing the 
 test("Talent reinvitation requires consent, preserves the source and creates at most one new application", async () => {
   const recruiter = await db.user.findUniqueOrThrow({ where: { id: ids.get("recruiter1") } });
   const entry = await db.talentEntry.findFirstOrThrow({
-    where: { revokedAt: null, expiresAt: { gt: new Date() }, application: { jobGroup: { groupId: recruiter.groupId } } },
+    where: { revokedAt: null, expiresAt: { gt: new Date() }, application: { ownerId: recruiter.id, jobGroup: { groupId: recruiter.groupId } } },
     include: { application: true },
   });
   const active = await db.jobGroup.findMany({
@@ -362,5 +374,187 @@ test("password changes hash the new value, preserve the current session and revo
   } finally {
     await db.session.deleteMany({ where: { userId: user.id } });
     await db.user.delete({ where: { id: user.id } });
+  }
+});
+
+test("OFFER proposal can be declined and resubmitted, reviewed only by a lead in the group", async () => {
+  const owner = await db.user.findUniqueOrThrow({ where: { id: ids.get("recruiter1") } });
+  const allocation = await db.jobGroup.findFirstOrThrow({
+    where: { groupId: owner.groupId, active: true, job: { status: "OPEN" } },
+  });
+  const candidate = await db.candidate.create({ data: {
+    normalizedEmail: `audit-proposal-${randomUUID()}@example.test`, fullName: "Audit proposal fixture",
+  } });
+  const application = await db.application.create({ data: {
+    candidateId: candidate.id, jobId: allocation.jobId, jobGroupId: allocation.id,
+    ownerId: owner.id, status: "EVALUATION",
+  } });
+  try {
+    const submit = (reason) => post("recruiter1", `/applications/${application.id}/proposals`)
+      .send({ proposedStatus: "OFFER", reason }).expect(201);
+    const review = (actor, proposal, approve) => post(actor, `/proposals/${proposal}/review`)
+      .send({ approve, reason: "Audit review" });
+    const first = (await submit("First proposal")).body;
+    const notices = (await get("lead1", "/notifications").expect(200)).body;
+    assert.ok(notices.some(({ id }) => id === `proposal:${first.id}`));
+    await review("recruiter1", first.id, true).expect(403);
+    await review("lead2", first.id, true).expect(404);
+    await review("lead1", first.id, false).expect(201);
+    assert.equal((await db.decisionProposal.findUniqueOrThrow({ where: { id: first.id } })).status, "DECLINED");
+    assert.equal((await db.application.findUniqueOrThrow({ where: { id: application.id } })).status, "EVALUATION");
+
+    const second = (await submit("Revised proposal")).body;
+    await review("lead1", second.id, true).expect(201);
+    await review("lead1", second.id, true).expect(409);
+    const result = await db.application.findUniqueOrThrow({
+      where: { id: application.id }, include: { histories: true },
+    });
+    assert.equal(result.status, "OFFER");
+    assert.deepEqual(result.histories.map(({ from, to }) => [from, to]), [["EVALUATION", "OFFER"]]);
+  } finally {
+    await db.decisionProposal.deleteMany({ where: { applicationId: application.id } });
+    await db.statusHistory.deleteMany({ where: { applicationId: application.id } });
+    await db.application.delete({ where: { id: application.id } });
+    await db.candidate.delete({ where: { id: candidate.id } });
+  }
+});
+
+test("admin assigns exactly one group and neither admin nor leads can add a second group", async () => {
+  const adminSession = await login("admin").expect(201);
+  tokens.set("admin", adminSession.body.accessToken);
+  const auth = { Authorization: `Bearer ${adminSession.body.accessToken}` };
+  const leadA = await db.user.findUniqueOrThrow({ where: { id: ids.get("lead1") } });
+  const leadB = await db.user.findUniqueOrThrow({ where: { id: ids.get("lead2") } });
+  const input = { title: "Policy test job", department: "Engineering", description: "Synthetic job", skills: [], level: "MID", headcount: 10 };
+  await http.post("/api/v1/jobs").set(auth).send(input).expect(400);
+  await http.post("/api/v1/jobs").set(auth).send({
+    ...input, allocations: [{ groupId: leadA.groupId, quota: 6 }, { groupId: leadB.groupId, quota: 4 }],
+  }).expect(400);
+  const created = (await http.post("/api/v1/jobs").set(auth).send({
+    ...input, allocations: [{ groupId: leadB.groupId, quota: 6 }],
+  }).expect(201)).body;
+  const own = (await post("lead1", "/jobs").send(input).expect(201)).body;
+  try {
+    const allocations = await db.jobGroup.findMany({ where: { jobId: created.id } });
+    assert.deepEqual(allocations.map(({ groupId, quota }) => ({ groupId, quota })), [{ groupId: leadB.groupId, quota: 6 }]);
+    await http.get(`/api/v1/jobs/${created.id}/available-groups`).set(auth).expect(200, []);
+    await http.put(`/api/v1/jobs/${created.id}/groups/${leadA.groupId}`).set(auth).send({ quota: 4 }).expect(409);
+    await http.put(`/api/v1/jobs/${created.id}/groups/${leadB.groupId}`).set(auth).send({ quota: 8 }).expect(200);
+    assert.equal(await db.jobGroup.count({ where: { jobId: own.id, groupId: leadA.groupId, quota: 10 } }), 1);
+    await http.put(`/api/v1/jobs/${own.id}/groups/${leadB.groupId}`)
+      .set("Authorization", "Bearer " + tokens.get("lead1")).send({ quota: 1 }).expect(403);
+    await post("lead1", `/jobs/${created.id}/transition`).send({ to: "OPEN" }).expect(403);
+    await http.post(`/api/v1/jobs/${created.id}/transition`).set(auth).send({ to: "OPEN" }).expect(201);
+  } finally {
+    await db.jobGroup.deleteMany({ where: { jobId: { in: [created.id, own.id] } } });
+    await db.job.deleteMany({ where: { id: { in: [created.id, own.id] } } });
+  }
+});
+
+test("admin appoints a successor and detaches the outgoing lead in the same transaction", async () => {
+  const auth = { Authorization: `Bearer ${tokens.get("admin")}` };
+  const key = randomUUID();
+  const group = await db.group.create({ data: { name: `Policy transition ${key}` } });
+  const add = (role, label) => db.user.create({ data: {
+    email: `${label}-${key}@example.test`, fullName: label, groupId: group.id, role, status: "ACTIVE",
+  } });
+  const [lead, temp, successor] = await Promise.all([add("HR_LEAD", "lead"), add("RECRUITER", "temp"), add("RECRUITER", "successor")]);
+  const job = await db.job.create({ data: {
+    code: `policy-${key}`, ownerId: lead.id, department: "Audit", description: "Synthetic",
+    skills: [], level: "MID", headcount: 1, title: "Policy transition", status: "OPEN",
+    groups: { create: { groupId: group.id, quota: 1 } },
+  }, include: { groups: true } });
+  const candidate = await db.candidate.create({ data: { normalizedEmail: `candidate-${key}@example.test`, fullName: "Synthetic" } });
+  const application = await db.application.create({ data: {
+    ownerId: lead.id, candidateId: candidate.id, jobId: job.id, jobGroupId: job.groups[0].id,
+  } });
+  const account = await db.googleAccount.create({ data: {
+    userId: lead.id, email: lead.email, googleSubject: `policy-${key}`, status: "DISCONNECTED",
+  } });
+  const starts = new Date(Date.now() + 3600000);
+  const interview = await db.interview.create({ data: {
+    applicationId: application.id, organizerId: lead.id, googleAccountId: account.id,
+    calendarId: "primary", eventId: `policy-${key}`, status: "SCHEDULED",
+    startAt: starts, endAt: new Date(starts.getTime() + 1800000), timezone: "Asia/Ho_Chi_Minh", mode: "ONLINE",
+  } });
+  await http.get(`/api/v1/interviews?interviewId=${interview.id}`).set(auth).expect(200)
+    .expect(({ body }) => assert.equal(body[0].id, interview.id));
+  await http.post(`/api/v1/groups/${group.id}/lead-transition`).set(auth).send({ temporaryId: temp.id }).expect(201);
+  assert.equal((await db.application.findUniqueOrThrow({ where: { id: application.id } })).ownerId, temp.id);
+  assert.equal((await db.user.findUniqueOrThrow({ where: { id: temp.id } })).role, "RECRUITER");
+  assert.equal((await db.interview.findUniqueOrThrow({ where: { id: interview.id } })).coordinatorId, temp.id);
+  await http.post(`/api/v1/groups/${group.id}/lead-appointment`).set(auth).send({ successorId: successor.id }).expect(201);
+  assert.equal((await db.application.findUniqueOrThrow({ where: { id: application.id } })).ownerId, successor.id);
+  assert.equal((await db.job.findUniqueOrThrow({ where: { id: job.id } })).ownerId, successor.id);
+  assert.equal((await db.user.findUniqueOrThrow({ where: { id: lead.id } })).groupId, null);
+  assert.equal((await db.user.findUniqueOrThrow({ where: { id: successor.id } })).role, "HR_LEAD");
+  const handed = await db.interview.findUniqueOrThrow({ where: { id: interview.id } });
+  assert.equal(handed.coordinatorId, successor.id);
+  assert.equal(handed.organizerId, lead.id);
+  assert.equal(handed.googleAccountId, account.id);
+  assert.equal(handed.eventId, interview.eventId);
+  assert.equal(handed.startAt.toISOString(), starts.toISOString());
+  const notices = await db.operation.findMany({
+    where: { type: "INTERVIEW_HANDOVER", payload: { path: ["recipientId"], equals: successor.id } },
+  });
+  assert.deepEqual(notices.map((notice) => notice.payload.interviewIds), [[interview.id]]);
+  const notifications = app.get(SourcesServiceHttp);
+  const receiver = await db.user.findUniqueOrThrow({ where: { id: successor.id } });
+  const href = `/interviews?interview=${interview.id}`;
+  assert.ok((await notifications.notifications(receiver)).some((notice) => notice.href === href));
+  assert.ok(!(await notifications.notifications(temp)).some((notice) => notice.href === href));
+  await http.post(`/api/v1/groups/${group.id}/lead-appointment`).set(auth)
+    .send({ successorId: temp.id, expectedSourceId: receiver.id, keepOutgoing: true }).expect(201);
+  assert.deepEqual(await db.user.findUniqueOrThrow({
+    where: { id: receiver.id }, select: { groupId: true, role: true },
+  }), { groupId: group.id, role: "RECRUITER" });
+  assert.equal((await db.user.findUniqueOrThrow({ where: { id: temp.id } })).role, "HR_LEAD");
+  assert.equal((await db.job.findUniqueOrThrow({ where: { id: job.id } })).ownerId, temp.id);
+  assert.equal((await db.application.findUniqueOrThrow({ where: { id: application.id } })).ownerId, receiver.id);
+  assert.equal((await db.interview.findUniqueOrThrow({ where: { id: interview.id } })).coordinatorId, receiver.id);
+
+
+
+});
+
+test("Drive backup keeps failed CVs queued after disconnect and retries without dropping the reserved ID", async () => {
+  const lead = await db.user.findUniqueOrThrow({ where: { id: ids.get("lead1") } });
+  const application = await db.application.findFirstOrThrow({ where: { jobGroup: { groupId: lead.groupId } } });
+  const original = await db.group.findUniqueOrThrow({ where: { id: lead.groupId },
+    select: { driveBackupFolderId: true, driveBackupEnabledAt: true } });
+  const key = randomUUID();
+  const folderId = "test-drive-folder";
+  const doc = await db.document.create({ data: {
+    applicationId: application.id, storageKey: `test-status-${key}`, fileName: "test.pdf", size: 1,
+    mimeType: "application/pdf", sha256: key, version: 100, source: "GMAIL",
+    driveBackupFileId: "test-reserved-id", driveBackupDestinationId: folderId,
+    driveBackupError: "Google Drive từ chối ghi.", driveBackupRetryAt: new Date(Date.now() + 300000),
+  } });
+  try {
+    await db.group.update({ where: { id: lead.groupId }, data: {
+      driveBackupFolderId: folderId, driveBackupEnabledAt: doc.createdAt,
+    } });
+    const path = "/google/drive-backup-status";
+    await get("recruiter1", path).expect(403);
+    await get("lead1", path).expect(200).expect(({ body }) => {
+      assert.equal(body.failed, 1);
+      assert.equal(body.connection, "disconnected");
+    });
+    await get("lead1", `/applications/${application.id}`).expect(200).expect(({ body }) => {
+      const document = body.documents.find(({ id }) => id === doc.id);
+      assert.equal(document.driveBackup.status, "failed");
+      assert.equal(document.storageKey, undefined);
+    });
+    await post("lead1", "/google/drive-backup-retry").send({}).expect(201, { queued: 1 });
+    await get("lead1", path).expect(200).expect(({ body }) => {
+      assert.equal(body.failed, 0);
+      assert.equal(body.pending, 1);
+    });
+    const queued = await db.document.findUniqueOrThrow({ where: { id: doc.id } });
+    assert.equal(queued.driveBackupFileId, doc.driveBackupFileId);
+    assert.equal(queued.driveBackupRetryAt, null);
+  } finally {
+    await db.document.delete({ where: { id: doc.id } });
+    await db.group.update({ where: { id: lead.groupId }, data: original });
   }
 });
