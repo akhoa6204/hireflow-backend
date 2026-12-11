@@ -16,6 +16,7 @@ import { SystemConfigModule } from "./module/system-config";
 import { GoogleModule } from "./module/google";
 import { CommunicationModule } from "./module/communication";
 import { InterviewsModule } from "./module/interviews";
+import { DashboardModule } from "./module/dashboard";
 import { TalentModule } from "./module/talent";
 import {
   demoDocumentEnabled,
@@ -42,6 +43,7 @@ class HealthController {
     CommunicationModule,
     InterviewsModule,
     TalentModule,
+    DashboardModule,
   ],
   controllers: [HealthController],
   providers: [{ provide: APP_GUARD, useClass: AuthGuard }],
