@@ -17,6 +17,18 @@ export class ApplicationsRepository {
     return this.db.application;
   }
 
+  get statusHistory() {
+    return this.db.statusHistory;
+  }
+
+  get interview() {
+    return this.db.interview;
+  }
+
+  get feedback() {
+    return this.db.feedback;
+  }
+
   get decisionProposal() {
     return this.db.decisionProposal;
   }

@@ -21,6 +21,12 @@ export class ApplicationsController {
   constructor(private readonly service: ApplicationsService) {}
 
   @Roles("ADMIN", "HR_LEAD", "RECRUITER")
+  @Get("applications/summary")
+  summary(@Actor() actor: User, @Query() query: unknown) {
+    return this.service.summary(actor, query);
+  }
+
+  @Roles("ADMIN", "HR_LEAD", "RECRUITER")
   @Get("applications")
   list(
     @Actor()

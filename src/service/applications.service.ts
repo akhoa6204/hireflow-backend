@@ -17,6 +17,7 @@ import { addVietnamCalendarMonths } from "../common/retention";
 
 import { SystemConfigService } from "./system-config.service";
 import { removeCv, storeCv } from "../common/cv-storage";
+import { applicationWhere, enrichApplications, listFilters, listOrder, STALE_DAYS } from "./application-list";
 
 const terminal: AppStatus[] = ["HIRED", "REJECTED", "WITHDRAWN"];
 export const next: Partial<Record<AppStatus, AppStatus[]>> = {
@@ -315,55 +316,54 @@ export class ApplicationsService {
     }
   }
 
-  async list(
-    u: User,
-
-    q: any,
-  ) {
+  async list(u: User, q: any) {
     const p = page(q);
     requireThat(u.role === "ADMIN" || u.groupId, "Group required", "forbidden");
-    const { search, includeTotal, ...filters } = parse(
-      z.object({
-        jobId: id.optional(),
-        ownerId: id.optional(),
-        status: z.nativeEnum(AppStatus).optional(),
-        search: z.string().trim().min(1).max(120).optional(),
-        includeTotal: z.enum(["true", "false"]).optional(),
-      }),
-      q,
-    );
+    const { includeTotal, status, sort, ...filters } = parse(listFilters, q);
+    const now = new Date();
     const where: Prisma.ApplicationWhereInput = {
-      ...filters,
-      ...(u.role === "ADMIN" ? {} : { jobGroup: { groupId: u.groupId! } }),
-      ...(u.role === "RECRUITER" ? { ownerId: u.id } : {}),
-      ...(search
-        ? {
-            candidate: {
-              OR: [
-                { fullName: { contains: search, mode: "insensitive" } },
-                { normalizedEmail: { contains: search, mode: "insensitive" } },
-              ],
-            },
-          }
-        : {}),
+      AND: [applicationWhere(u, filters, now), status ? { status } : {}],
     };
-    const rows = this.repository.application.findMany({
-      where,
-      include: {
-        candidate: true,
-        job: true,
-        owner: { select: { id: true, fullName: true } },
-      },
-      skip: (p.page - 1) * p.limit,
-      take: p.limit,
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-    });
+    const rows = this.repository.application
+      .findMany({
+        where,
+        include: {
+          candidate: true,
+          job: true,
+          owner: { select: { id: true, fullName: true } },
+          intakes: { select: { source: true }, orderBy: { createdAt: "asc" }, take: 1 },
+        },
+        skip: (p.page - 1) * p.limit,
+        take: p.limit,
+        orderBy: listOrder(sort),
+      })
+      .then((found) => enrichApplications(this.repository, found, now));
     if (includeTotal !== "true") return rows;
     const [data, total] = await Promise.all([
       rows,
       this.repository.application.count({ where }),
     ]);
     return { data, meta: { ...p, total } };
+  }
+
+  /** Counts for the status tabs and quick filters, using the same filters as the list but every status. */
+  async summary(u: User, q: any) {
+    requireThat(u.role === "ADMIN" || u.groupId, "Group required", "forbidden");
+    const { status: _status, includeTotal: _total, sort: _sort, stale: _stale, ownerId: _owner, ...filters } = parse(listFilters, q);
+    const now = new Date();
+    const base = applicationWhere(u, filters, now);
+    const [statuses, mine, stale] = await Promise.all([
+      this.repository.application.groupBy({ by: ["status"], where: base, _count: { _all: true } }),
+      this.repository.application.count({ where: { AND: [base, { ownerId: u.id }] } }),
+      this.repository.application.count({ where: applicationWhere(u, { ...filters, stale: "true" }, now) }),
+    ]);
+    return {
+      statuses: Object.fromEntries(statuses.map((row) => [row.status, row._count._all])),
+      total: statuses.reduce((sum, row) => sum + row._count._all, 0),
+      mine,
+      stale,
+      staleDays: STALE_DAYS,
+    };
   }
 
   async detail(
