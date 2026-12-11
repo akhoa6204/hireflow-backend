@@ -1,4 +1,4 @@
-import { User, JobStatus, Prisma } from "@prisma/client";
+import { AppStatus, User, JobStatus, Prisma } from "@prisma/client";
 import { z } from "zod";
 import { randomUUID } from "crypto";
 import { parse, id, text, requireThat, page } from "../common/core";
@@ -25,89 +25,178 @@ export const jobTransitions: Record<JobStatus, JobStatus[]> = {
   CLOSED: ["OPEN"],
 };
 
+const NO_GROUP = "00000000-0000-0000-0000-000000000000";
+const DAY = 24 * 60 * 60 * 1000;
+const DEADLINE_SOON_DAYS = 30;
+const ACTIVE_STATUSES: AppStatus[] = ["SCREENING", "INTERVIEW", "EVALUATION", "OFFER"];
+
+const listFilters = z.object({
+  status: z.nativeEnum(JobStatus).optional(),
+  search: z.string().trim().min(1).max(120).optional(),
+  groupId: id.optional(),
+  ownerId: id.optional(),
+  assigned: z.enum(["true", "false"]).optional(),
+  mine: z.enum(["true", "false"]).optional(),
+  deadline: z.enum(["soon", "overdue", "none"]).optional(),
+  includeTotal: z.enum(["true", "false"]).optional(),
+  includeStats: z.enum(["true", "false"]).optional(),
+});
+
+/** Jobs a user may see: all for admins, otherwise their group's jobs and their own unallocated drafts. */
+function jobScope(u: User): Prisma.JobWhereInput {
+  if (u.role === "ADMIN") return {};
+  return {
+    OR: [
+      { ownerId: u.id, groups: { none: { active: true } } },
+      { groups: { some: { groupId: u.groupId || NO_GROUP, active: true } } },
+    ],
+  };
+}
+
 @Injectable()
 export class JobsService {
   constructor(private readonly repository: JobsRepository) {}
 
-  async list(
-    u: User,
-
-    q: any,
-  ) {
+  async list(u: User, q: any) {
     const p = page(q);
-    const filters = parse(
-      z.object({
-        status: z.nativeEnum(JobStatus).optional(),
-        search: z.string().trim().min(1).max(120).optional(),
-        groupId: id.optional(),
-        assigned: z.enum(["true", "false"]).optional(),
-        includeTotal: z.enum(["true", "false"]).optional(),
+    const filters = parse(listFilters, q);
+    const where = this.listWhere(u, filters);
+    const rows = this.repository.job.findMany({
+      where,
+      include: {
+        owner: { select: { id: true, fullName: true } },
+        groups: {
+          where: u.role === "ADMIN" ? undefined : { groupId: u.groupId ?? NO_GROUP },
+          include: {
+            group: { select: { id: true, name: true } },
+            _count: { select: { assignments: { where: { active: true } } } },
+          },
+        },
+      },
+      skip: (p.page - 1) * p.limit,
+      take: p.limit,
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    });
+    const withStats = filters.includeStats === "true"
+      ? rows.then((jobs) => this.attachStats(u, jobs))
+      : rows;
+    if (filters.includeTotal !== "true") return withStats;
+    const [data, total] = await Promise.all([
+      withStats,
+      this.repository.job.count({ where }),
+    ]);
+    return { data, meta: { ...p, total } };
+  }
+
+  /** Status tabs and headline figures for the positions screen, in the caller's scope. */
+  async summary(u: User, q: any) {
+    const filters = parse(listFilters.pick({ mine: true }), q);
+    const scope = this.listWhere(u, filters);
+    const open: Prisma.JobWhereInput = { AND: [scope, { status: "OPEN" }] };
+    const now = new Date();
+    const soon = new Date(now.valueOf() + DEADLINE_SOON_DAYS * DAY);
+    const applications = this.applicationScope(u);
+    const [statuses, openJobs, nearDeadline, pipeline, hired] = await Promise.all([
+      this.repository.job.groupBy({ by: ["status"], where: scope, _count: { _all: true } }),
+      this.repository.job.findMany({
+        where: open,
+        select: {
+          headcount: true,
+          groups: {
+            where: { active: true, ...(u.role === "ADMIN" ? {} : { groupId: u.groupId ?? NO_GROUP }) },
+            select: { quota: true, _count: { select: { assignments: { where: { active: true } } } } },
+          },
+        },
       }),
-      q,
+      this.repository.job.count({ where: { AND: [open, { deadline: { gte: now, lt: soon } }] } }),
+      this.repository.application.count({
+        where: { ...applications, status: { in: ACTIVE_STATUSES }, job: open },
+      }),
+      this.repository.application.count({ where: { ...applications, status: "HIRED", job: open } }),
+    ]);
+    const quota = openJobs.reduce(
+      (sum, job) => sum + (u.role === "ADMIN" ? job.headcount : job.groups.reduce((total, row) => total + row.quota, 0)),
+      0,
     );
-    const scope: Prisma.JobWhereInput =
-      u.role === "ADMIN"
-        ? {}
-        : {
-            OR: [
-              { ownerId: u.id, groups: { none: { active: true } } },
-              {
-                groups: {
-                  some: {
-                    groupId:
-                      u.groupId || "00000000-0000-0000-0000-000000000000",
-                    active: true,
-                  },
-                },
-              },
-            ],
-          };
+    return {
+      statuses: Object.fromEntries(statuses.map((row) => [row.status, row._count._all])),
+      openJobs: openJobs.length,
+      quota,
+      hired,
+      pipeline,
+      nearDeadline,
+      unassigned: u.role === "HR_LEAD"
+        ? openJobs.filter((job) => job.groups.some((row) => row._count.assignments === 0)).length
+        : null,
+    };
+  }
+
+  private listWhere(u: User, filters: Partial<z.infer<typeof listFilters>>): Prisma.JobWhereInput {
     const search = filters.search;
-    const where: Prisma.JobWhereInput = {
+    const now = new Date();
+    return {
       AND: [
-        scope,
+        jobScope(u),
         { status: filters.status },
         ...(filters.groupId
           ? [{ groups: { some: { groupId: filters.groupId, active: true } } }]
           : []),
         ...(filters.assigned === "true"
-          ? [
-              {
-                groups: {
-                  some: {
-                    active: true,
-                    groupId:
-                      u.groupId ?? "00000000-0000-0000-0000-000000000000",
-                  },
+          ? [{ groups: { some: { active: true, groupId: u.groupId ?? NO_GROUP } } }]
+          : []),
+        ...(filters.mine === "true"
+          ? [{
+              groups: {
+                some: {
+                  active: true,
+                  groupId: u.groupId ?? NO_GROUP,
+                  assignments: { some: { userId: u.id, active: true } },
                 },
               },
-            ]
+            }]
           : []),
+        ...(filters.ownerId ? [{ ownerId: filters.ownerId }] : []),
+        ...(filters.deadline === "soon"
+          ? [{ deadline: { gte: now, lt: new Date(now.valueOf() + DEADLINE_SOON_DAYS * DAY) } }]
+          : filters.deadline === "overdue"
+            ? [{ deadline: { lt: now } }]
+            : filters.deadline === "none"
+              ? [{ deadline: null }]
+              : []),
         ...(search
-          ? [
-              {
-                OR: [
-                  { code: { contains: search, mode: "insensitive" as const } },
-                  { title: { contains: search, mode: "insensitive" as const } },
-                ],
-              },
-            ]
+          ? [{
+              OR: [
+                { code: { contains: search, mode: "insensitive" as const } },
+                { title: { contains: search, mode: "insensitive" as const } },
+              ],
+            }]
           : []),
       ],
     };
-    const rows = this.repository.job.findMany({
-      where,
-      include: { groups: u.role === "ADMIN" ? true : { where: { groupId: u.groupId ?? "00000000-0000-0000-0000-000000000000" } } },
-      skip: (p.page - 1) * p.limit,
-      take: p.limit,
-      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+  }
+
+  /** Applications the caller may count: everything for admins, the group for leads, own files for recruiters. */
+  private applicationScope(u: User): Prisma.ApplicationWhereInput {
+    if (u.role === "ADMIN") return {};
+    return {
+      jobGroup: { groupId: u.groupId ?? NO_GROUP },
+      ...(u.role === "RECRUITER" ? { ownerId: u.id } : {}),
+    };
+  }
+
+  private async attachStats<T extends { id: string }>(u: User, jobs: T[]) {
+    if (!jobs.length) return [];
+    const counts = await this.repository.application.groupBy({
+      by: ["jobId", "status"],
+      where: { ...this.applicationScope(u), jobId: { in: jobs.map((job) => job.id) } },
+      _count: { _all: true },
     });
-    if (filters.includeTotal !== "true") return rows;
-    const [data, total] = await Promise.all([
-      rows,
-      this.repository.job.count({ where }),
-    ]);
-    return { data, meta: { ...p, total } };
+    return jobs.map((job) => {
+      const stages: Partial<Record<AppStatus, number>> = {};
+      for (const row of counts) if (row.jobId === job.id) stages[row.status] = row._count._all;
+      const total = Object.values(stages).reduce((sum, value) => sum + (value ?? 0), 0);
+      return { ...job, stats: { stages, total, hired: stages.HIRED ?? 0 } };
+    });
   }
 
   async detail(
@@ -136,9 +225,15 @@ export class JobsService {
             }),
       },
       include: {
+        owner: { select: { id: true, fullName: true } },
         groups: {
           include: {
             group: { select: { name: true } },
+            assignments: {
+              where: { active: true, user: { status: "ACTIVE" } },
+              select: { user: { select: { id: true, fullName: true, role: true } } },
+              orderBy: { user: { fullName: "asc" } },
+            },
             _count: {
               select: { applications: { where: { status: "HIRED" } } },
             },
@@ -326,6 +421,68 @@ export class JobsService {
       where: { ...(actor.role === "ADMIN" ? {} : { id: actor.groupId ?? "00000000-0000-0000-0000-000000000000" }), jobGroups: { none: { jobId, active: true } } },
       select: { id: true, name: true },
       orderBy: { name: "asc" },
+    });
+  }
+
+  /** Members of the lead's group who can be assigned to the job. */
+  async assignableUsers(actor: User, jobId: string) {
+    parse(id, jobId);
+    requireThat(actor.role === "HR_LEAD" && actor.groupId, "Group required", "forbidden");
+    const allocation = await this.repository.jobGroup.findFirst({
+      where: { jobId, groupId: actor.groupId, active: true },
+      select: { id: true },
+    });
+    requireThat(allocation, "Vị trí chưa được phân bổ cho nhóm của bạn.", "missing");
+    return this.repository.user.findMany({
+      where: { groupId: actor.groupId, status: "ACTIVE", role: { in: ["HR_LEAD", "RECRUITER"] } },
+      select: { id: true, fullName: true, role: true },
+      orderBy: { fullName: "asc" },
+    });
+  }
+
+  /** Replace who works on the job inside the lead's group. Quota stays on the group allocation. */
+  async assign(actor: User, jobId: string, body: unknown) {
+    parse(id, jobId);
+    const { userIds } = parse(
+      z.object({ userIds: z.array(id).max(50).transform((ids) => [...new Set(ids)]) }),
+      body,
+    );
+    requireThat(actor.role === "HR_LEAD" && actor.groupId, "Group required", "forbidden");
+    return this.repository.transaction(async (tx) => {
+      const allocation = await tx.jobGroup.findFirst({
+        where: { jobId, groupId: actor.groupId!, active: true },
+        select: { id: true, job: { select: { status: true } } },
+      });
+      requireThat(allocation, "Vị trí chưa được phân bổ cho nhóm của bạn.", "missing");
+      requireThat(allocation.job.status !== "CLOSED", "Vị trí đã đóng.", "conflict");
+      const members = userIds.length
+        ? await tx.user.findMany({
+            where: {
+              id: { in: userIds },
+              groupId: actor.groupId!,
+              status: "ACTIVE",
+              role: { in: ["HR_LEAD", "RECRUITER"] },
+            },
+            select: { id: true },
+          })
+        : [];
+      requireThat(members.length === userIds.length, "Chỉ giao cho thành viên đang hoạt động trong nhóm.", "forbidden");
+      await tx.jobAssignment.updateMany({
+        where: { jobGroupId: allocation.id, userId: { notIn: userIds }, active: true },
+        data: { active: false },
+      });
+      for (const userId of userIds) {
+        await tx.jobAssignment.upsert({
+          where: { jobGroupId_userId: { jobGroupId: allocation.id, userId } },
+          create: { jobGroupId: allocation.id, userId },
+          update: { active: true },
+        });
+      }
+      return tx.jobAssignment.findMany({
+        where: { jobGroupId: allocation.id, active: true },
+        select: { user: { select: { id: true, fullName: true, role: true } } },
+        orderBy: { user: { fullName: "asc" } },
+      });
     });
   }
 

@@ -13,6 +13,14 @@ export class JobsRepository {
     return this.db.jobGroup;
   }
 
+  get application() {
+    return this.db.application;
+  }
+
+  get user() {
+    return this.db.user;
+  }
+
   get group() {
     return this.db.group;
   }
