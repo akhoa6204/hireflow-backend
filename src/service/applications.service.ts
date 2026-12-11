@@ -422,8 +422,18 @@ export class ApplicationsService {
           },
           orderBy: { startAt: "desc" },
         },
-        histories: true,
-        proposals: true,
+        owner: { select: { id: true, fullName: true } },
+        histories: {
+          include: { actor: { select: { id: true, fullName: true } } },
+          orderBy: { createdAt: "asc" },
+        },
+        proposals: {
+          include: {
+            proposer: { select: { id: true, fullName: true } },
+            reviewer: { select: { id: true, fullName: true } },
+          },
+          orderBy: { createdAt: "desc" },
+        },
         intakes: {
           where: { sourceGroupId: u.role === "ADMIN" ? undefined : u.groupId! },
           select: {
@@ -438,6 +448,33 @@ export class ApplicationsService {
       },
     });
     if (!application) return null;
+    const [schedule, emails] = await Promise.all([
+      this.repository.interview.findMany({
+        where: { applicationId: a },
+        orderBy: { startAt: "desc" },
+        select: {
+          id: true,
+          startAt: true,
+          endAt: true,
+          mode: true,
+          location: true,
+          meetLink: true,
+          status: true,
+          coordinator: { select: { id: true, fullName: true } },
+          attendees: {
+            select: { id: true, email: true, type: true, response: true, feedback: { select: { id: true } } },
+            orderBy: { email: "asc" },
+          },
+        },
+      }),
+      // Mail stays private to the mailbox owner: only messages from the caller's own Google account.
+      this.repository.emailMessage.findMany({
+        where: { applicationId: a, googleAccount: { userId: u.id } },
+        orderBy: [{ receivedAt: "desc" }, { id: "desc" }],
+        take: 50,
+        select: { id: true, subject: true, sender: true, recipients: true, direction: true, receivedAt: true, body: true },
+      }),
+    ]);
     const phone = application.candidate.phone;
     const sharedPhone = phone
       ? (await this.repository.candidate.count({
@@ -469,7 +506,16 @@ export class ApplicationsService {
     });
     const { documents, jobGroup, ...details } = application;
     const backup = jobGroup?.group;
-    return { ...details, intakes, sharedPhone, documents: documents.map(({
+    return { ...details, intakes, sharedPhone,
+      schedule: schedule.map((interview) => ({
+        ...interview,
+        attendees: interview.attendees.map(({ feedback, ...attendee }) => ({ ...attendee, submitted: Boolean(feedback) })),
+      })),
+      emails: emails.map(({ body, ...message }) => ({
+        ...message,
+        snippet: (body ?? "").replace(/\s+/g, " ").trim().slice(0, 200),
+      })),
+      documents: documents.map(({
       storageKey, createdAt, driveBackupCompletedAt, driveBackupDestinationId, driveBackupError, ...document
     }) => {
       const eligible = backup?.driveBackupFolderId && backup.driveBackupEnabledAt &&

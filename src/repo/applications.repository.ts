@@ -25,6 +25,10 @@ export class ApplicationsRepository {
     return this.db.interview;
   }
 
+  get emailMessage() {
+    return this.db.emailMessage;
+  }
+
   get feedback() {
     return this.db.feedback;
   }
