@@ -22,6 +22,10 @@ export class TalentRepository {
     return this.db.intake;
   }
 
+  get statusHistory() {
+    return this.db.statusHistory;
+  }
+
   get talentEntry() {
     return this.db.talentEntry;
   }
