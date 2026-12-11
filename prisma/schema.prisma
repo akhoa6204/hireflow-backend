@@ -127,6 +127,7 @@ model User {
  status UserStatus @default(INVITED)
  groupId String? @db.Uuid
  group Group? @relation(fields:[groupId], references:[id])
+ lastLoginAt DateTime?
  jobs Job[]
  assignments JobAssignment[]
  applications Application[]

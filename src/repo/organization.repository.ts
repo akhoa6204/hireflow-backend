@@ -17,6 +17,18 @@ export class OrganizationRepository {
     return this.db.user;
   }
 
+  get application() {
+    return this.db.application;
+  }
+
+  get jobAssignment() {
+    return this.db.jobAssignment;
+  }
+
+  get jobGroup() {
+    return this.db.jobGroup;
+  }
+
   get transaction(): Db["$transaction"] {
     return this.db.$transaction.bind(this.db);
   }

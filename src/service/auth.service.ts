@@ -33,8 +33,15 @@ export class AuthService {
     );
   }
 
-  private async createSession(tx: Prisma.TransactionClient, userId: string) {
+  private async createSession(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    signIn = false,
+  ) {
     const raw = token();
+    // Token refreshes rotate sessions too; only a real sign-in moves lastLoginAt.
+    if (signIn)
+      await tx.user.update({ where: { id: userId }, data: { lastLoginAt: new Date() } });
     const session = await tx.session.create({
       data: {
         userId,
@@ -134,7 +141,7 @@ export class AuthService {
       ) {
         throw new UnauthorizedException("Invalid credentials");
       }
-      return this.createSession(tx, u.id);
+      return this.createSession(tx, u.id, true);
     });
     return this.issue(issued, res);
   }
@@ -201,7 +208,7 @@ export class AuthService {
         where: { userId: user.id, revokedAt: null },
         data: { revokedAt: now },
       });
-      return this.createSession(tx, user.id);
+      return this.createSession(tx, user.id, true);
     });
     return this.issue(issued, res);
   }
