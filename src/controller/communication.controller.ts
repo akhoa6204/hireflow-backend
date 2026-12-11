@@ -125,6 +125,11 @@ export class SourcesController {
     return this.service.inbox(u, q);
   }
 
+  @Get("intakes/summary")
+  intakeSummary(@Actor() actor: User) {
+    return this.service.intakeSummary(actor);
+  }
+
   @Get("intakes")
   async intakes(
     @Actor()

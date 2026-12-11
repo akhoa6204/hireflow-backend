@@ -1223,6 +1223,25 @@ export class SourcesServiceHttp {
     return sendPrivateCv(res, buf, mime, name, preview);
   }
 
+  /** Figures for the inbox header: the caller's own intake queue and own mailbox only. */
+  async intakeSummary(u: User, now = new Date()) {
+    const offset = 7 * 60 * 60 * 1000;
+    const local = new Date(now.valueOf() + offset);
+    const today = new Date(Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()) - offset);
+    const [pending, importedToday, inboundToday] = await Promise.all([
+      this.repository.intake.count({
+        where: { sourceOwnerId: u.id, status: { in: ["PENDING_REVIEW", "EXCEPTION", "RETRY"] } },
+      }),
+      this.repository.intake.count({
+        where: { sourceOwnerId: u.id, status: "IMPORTED", updatedAt: { gte: today } },
+      }),
+      this.repository.emailMessage.count({
+        where: { googleAccount: { userId: u.id }, direction: "INBOUND", receivedAt: { gte: today } },
+      }),
+    ]);
+    return { pending, importedToday, inboundToday };
+  }
+
   async intakes(
     u: User,
 
