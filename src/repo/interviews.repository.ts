@@ -25,6 +25,10 @@ export class InterviewsRepository {
     return this.db.feedbackToken;
   }
 
+  get user() {
+    return this.db.user;
+  }
+
   get interview() {
     return this.db.interview;
   }
