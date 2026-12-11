@@ -39,6 +39,16 @@ const transitionSchema = z.object({
   interviewIds: z.array(id).optional(),
 });
 
+const userListSchema = z.object({
+  search: z.string().trim().max(120).optional(),
+  role: z.enum(["ADMIN", "HR_LEAD", "RECRUITER"]).optional(),
+  status: z.enum(["INVITED", "ACTIVE", "SUSPENDED", "DEACTIVATED"]).optional(),
+  groupId: id.optional(),
+  unassigned: z.enum(["true", "false"]).optional(),
+  includeTotal: z.enum(["true", "false"]).optional(),
+  includeStats: z.enum(["true", "false"]).optional(),
+});
+
 function openInterviewsFor(userId: string): Prisma.InterviewWhereInput {
   return {
     status: { in: ["PENDING", "SCHEDULED"] },
@@ -53,34 +63,129 @@ export class OrganizationService {
     private readonly config?: SystemConfigService,
   ) {}
 
-  list(
-    u: User,
-
-    q: any,
-  ) {
+  async list(u: User, q: any) {
     const p = page(q);
-    return this.repository.user.findMany({
-      where:
-        u.role === "ADMIN"
-          ? q.unassigned === "true"
-            ? { groupId: null, role: { not: "ADMIN" } }
+    const filters = parse(userListSchema, q ?? {});
+    const isAdmin = u.role === "ADMIN";
+    const search = filters.search;
+    const where: Prisma.UserWhereInput = {
+      ...(isAdmin
+        ? filters.unassigned === "true"
+          ? { groupId: null, role: { not: "ADMIN" } }
+          : filters.groupId
+            ? { groupId: filters.groupId }
             : {}
-          : { groupId: u.groupId || "00000000-0000-0000-0000-000000000000" },
-      select: safeUser,
+        : { groupId: u.groupId || "00000000-0000-0000-0000-000000000000" }),
+      ...(filters.role ? { role: filters.role } : {}),
+      ...(filters.status ? { status: filters.status } : {}),
+      ...(search
+        ? {
+            OR: [
+              { fullName: { contains: search, mode: "insensitive" } },
+              { email: { contains: search, mode: "insensitive" } },
+            ],
+          }
+        : {}),
+    };
+    const rows = this.repository.user.findMany({
+      where,
+      select: {
+        ...safeUser,
+        lastLoginAt: true,
+        group: { select: { id: true, name: true } },
+        google: { select: { status: true } },
+      },
       skip: (p.page - 1) * p.limit,
       take: p.limit,
       orderBy: { createdAt: "desc" },
     });
+    const withStats = async () => {
+      const users = await rows;
+      if (filters.includeStats !== "true" || !users.length) return users;
+      const ids = users.map((user) => user.id);
+      const [owned, assigned] = await Promise.all([
+        this.repository.application.groupBy({
+          by: ["ownerId"],
+          where: {
+            ownerId: { in: ids },
+            status: { in: ["SCREENING", "INTERVIEW", "EVALUATION", "OFFER"] },
+          },
+          _count: { _all: true },
+        }),
+        this.repository.jobAssignment.groupBy({
+          by: ["userId"],
+          where: {
+            userId: { in: ids },
+            active: true,
+            jobGroup: { active: true, job: { status: "OPEN" } },
+          },
+          _count: { _all: true },
+        }),
+      ]);
+      const ownedBy = new Map(owned.map((row) => [row.ownerId, row._count._all]));
+      const assignedTo = new Map(assigned.map((row) => [row.userId, row._count._all]));
+      return users.map((user) => ({
+        ...user,
+        activeApplications: ownedBy.get(user.id) ?? 0,
+        openAssignments: assignedTo.get(user.id) ?? 0,
+      }));
+    };
+    if (filters.includeTotal !== "true") return withStats();
+    const [data, total] = await Promise.all([
+      withStats(),
+      this.repository.user.count({ where }),
+    ]);
+    return { data, meta: { ...p, total } };
   }
 
-  groups(u: User) {
-    return this.repository.group.findMany({
+  async groups(u: User) {
+    const groups = await this.repository.group.findMany({
       where:
         u.role === "ADMIN"
           ? {}
           : { id: u.groupId || "00000000-0000-0000-0000-000000000000" },
-      select: { id: true, name: true, description: true, users: { select: safeUser } },
+      select: {
+        id: true,
+        name: true,
+        description: true,
+        driveBackupEnabledAt: true,
+        users: { select: { ...safeUser, lastLoginAt: true } },
+        _count: {
+          select: {
+            jobGroups: { where: { active: true, job: { status: "OPEN" } } },
+          },
+        },
+      },
+      orderBy: { name: "asc" },
     });
+    if (!groups.length) return groups;
+    const active = await this.repository.application.groupBy({
+      by: ["jobGroupId"],
+      where: {
+        status: { in: ["SCREENING", "INTERVIEW", "EVALUATION", "OFFER"] },
+        jobGroup: { groupId: { in: groups.map((group) => group.id) } },
+      },
+      _count: { _all: true },
+    });
+    const jobGroups = active.length
+      ? await this.repository.jobGroup.findMany({
+          where: { id: { in: active.map((row) => row.jobGroupId) } },
+          select: { id: true, groupId: true },
+        })
+      : [];
+    const groupOf = new Map(jobGroups.map((row) => [row.id, row.groupId]));
+    const activeByGroup = new Map<string, number>();
+    for (const row of active) {
+      const groupId = groupOf.get(row.jobGroupId);
+      if (groupId)
+        activeByGroup.set(groupId, (activeByGroup.get(groupId) ?? 0) + row._count._all);
+    }
+    return groups.map(({ _count, ...group }) => ({
+      ...group,
+      openJobs: _count.jobGroups,
+      activeApplications: activeByGroup.get(group.id) ?? 0,
+      driveBackup: group.driveBackupEnabledAt ? "ENABLED" : "OFF",
+    }));
   }
 
   async userDetail(actor: User, userId: string) {
