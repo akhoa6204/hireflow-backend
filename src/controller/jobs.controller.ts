@@ -27,6 +27,11 @@ export class JobsController {
     return this.service.unallocate(actor, jobId, groupId);
   }
 
+  @Get("jobs/summary")
+  summary(@Actor() actor: User, @Query() query: unknown) {
+    return this.service.summary(actor, query);
+  }
+
   @Get("jobs")
   list(
     @Actor()
@@ -45,6 +50,18 @@ export class JobsController {
     jid: string,
   ) {
     return this.service.detail(u, jid);
+  }
+
+  @Roles("HR_LEAD")
+  @Get("jobs/:id/assignable-users")
+  assignableUsers(@Actor() actor: User, @Param("id") jobId: string) {
+    return this.service.assignableUsers(actor, jobId);
+  }
+
+  @Roles("HR_LEAD")
+  @Put("jobs/:id/assignments")
+  assign(@Actor() actor: User, @Param("id") jobId: string, @Body() body: unknown) {
+    return this.service.assign(actor, jobId, body);
   }
 
   @Roles("ADMIN", "HR_LEAD")
