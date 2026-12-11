@@ -11,7 +11,11 @@ import {
 import { z } from "zod";
 import { Injectable } from "@nestjs/common";
 import { addVietnamCalendarMonths } from "../common/retention";
+import { averageDays, cumulativeFunnel } from "../common/dashboard-period";
 import { TalentRepository } from "../repo/talent.repository";
+
+const REPORT_FUNNEL_LIMIT = 5000;
+const activeReportStatuses = ["SCREENING", "INTERVIEW", "EVALUATION", "OFFER"];
 
 @Injectable()
 export class TalentService {
@@ -321,37 +325,77 @@ export class TalentService {
             lt: to ? new Date(to) : undefined,
           }
         : undefined;
-    const where = { jobId, createdAt, jobGroup: { groupId: u.groupId } };
-    const [pipeline, owners, groups, sources] = await Promise.all([
-      this.repository.application.groupBy({
-        by: ["status"],
-        where,
-        _count: { _all: true },
-      }),
-      this.repository.application.groupBy({
-        by: ["ownerId", "status"],
-        where,
-        _count: { _all: true },
-      }),
-      this.repository.jobGroup.findMany({
-        where: { groupId: u.groupId, active: true, jobId },
-        select: {
-          id: true,
-          quota: true,
-          job: { select: { id: true, title: true, status: true } },
-          _count: { select: { applications: { where: { status: "HIRED" } } } },
-        },
-      }),
-      this.repository.intake.groupBy({
-        by: ["source"],
-        where: {
-          status: "IMPORTED",
-          sourceGroupId: u.groupId,
-          application: where,
-        },
-        _count: { _all: true },
-      }),
-    ]);
+    // Recruiters only see the applications they own; leads see the whole group.
+    const mine = u.role === "RECRUITER";
+    const where: Prisma.ApplicationWhereInput = {
+      jobId,
+      createdAt,
+      jobGroup: { groupId: u.groupId },
+      ...(mine ? { ownerId: u.id } : {}),
+    };
+    const [pipeline, owners, groups, sources, perJob, funnelRows, hires] =
+      await Promise.all([
+        this.repository.application.groupBy({
+          by: ["status"],
+          where,
+          _count: { _all: true },
+        }),
+        this.repository.application.groupBy({
+          by: ["ownerId", "status"],
+          where,
+          _count: { _all: true },
+        }),
+        this.repository.jobGroup.findMany({
+          where: { groupId: u.groupId, active: true, jobId },
+          select: {
+            id: true,
+            quota: true,
+            job: { select: { id: true, title: true, code: true, status: true } },
+            _count: {
+              select: {
+                applications: {
+                  where: { status: "HIRED", ...(mine ? { ownerId: u.id } : {}) },
+                },
+              },
+            },
+          },
+        }),
+        this.repository.intake.groupBy({
+          by: ["source"],
+          where: {
+            status: "IMPORTED",
+            sourceGroupId: u.groupId,
+            application: where,
+          },
+          _count: { _all: true },
+        }),
+        this.repository.application.groupBy({
+          by: ["jobGroupId", "status"],
+          where,
+          _count: { _all: true },
+        }),
+        this.repository.application.findMany({
+          where,
+          take: REPORT_FUNNEL_LIMIT,
+          select: { status: true, histories: { select: { to: true } } },
+        }),
+        this.repository.statusHistory.findMany({
+          where: { to: "HIRED", application: where },
+          select: {
+            createdAt: true,
+            application: {
+              select: {
+                createdAt: true,
+                intakes: {
+                  select: { source: true },
+                  orderBy: { createdAt: "asc" },
+                  take: 1,
+                },
+              },
+            },
+          },
+        }),
+      ]);
     const ownerIds = [...new Set(owners.map((owner) => owner.ownerId))];
     const people = ownerIds.length
       ? await this.repository.user.findMany({
@@ -360,7 +404,53 @@ export class TalentService {
         })
       : [];
     const names = new Map(people.map((person) => [person.id, person.fullName]));
+    const count = (status?: string) =>
+      pipeline
+        .filter((row) => !status || row.status === status)
+        .reduce((sum, row) => sum + row._count._all, 0);
+    const hiredBySource = new Map<string, number>();
+    for (const hire of hires) {
+      const source = hire.application.intakes[0]?.source ?? "MANUAL";
+      hiredBySource.set(source, (hiredBySource.get(source) ?? 0) + 1);
+    }
     return {
+      scope: mine ? "mine" : "group",
+      totals: {
+        applications: count(),
+        active: activeReportStatuses.reduce((sum, status) => sum + count(status), 0),
+        hired: count("HIRED"),
+        rejected: count("REJECTED") + count("WITHDRAWN"),
+      },
+      timeToHire: {
+        avgDays: averageDays(
+          hires.map((hire) => ({ from: hire.application.createdAt, to: hire.createdAt })),
+        ),
+        hires: hires.length,
+      },
+      funnel: cumulativeFunnel(
+        funnelRows.map((row) => ({
+          status: row.status,
+          history: row.histories.map((item) => item.to),
+        })),
+      ),
+      hiredBySource: [...hiredBySource]
+        .map(([source, total]) => ({ source, count: total }))
+        .sort((a, b) => b.count - a.count),
+      jobs: groups.map((group) => {
+        const rows = perJob.filter((row) => row.jobGroupId === group.id);
+        const total = rows.reduce((sum, row) => sum + row._count._all, 0);
+        const hired = rows
+          .filter((row) => row.status === "HIRED")
+          .reduce((sum, row) => sum + row._count._all, 0);
+        return {
+          jobGroupId: group.id,
+          job: group.job,
+          quota: group.quota,
+          applications: total,
+          hired,
+          hiredAllTime: group._count.applications,
+        };
+      }),
       pipeline,
       owners: owners.map((owner) => ({
         ...owner,
