@@ -521,9 +521,13 @@ export class InterviewService {
 
   async list(u: User, query: unknown = {}) {
     requireThat(u.role === "ADMIN" || u.groupId, "Group required", "forbidden");
-    const { search, includeTotal, month, upcomingOnly, interviewId } = parse(
+    const { search, includeTotal, month, upcomingOnly, interviewId, from, to, jobId, interviewerId } = parse(
       z.object({
         interviewId: id.optional(),
+        from: z.string().datetime().optional(),
+        to: z.string().datetime().optional(),
+        jobId: id.optional(),
+        interviewerId: id.optional(),
         search: z.string().trim().min(1).max(120).optional(),
         includeTotal: z.literal("true").optional(),
         upcomingOnly: z.literal("true").optional(),
@@ -562,6 +566,25 @@ export class InterviewService {
         { attendees: { some: { email: contains } } },
       ];
     }
+    requireThat(
+      !from || !to || (new Date(from) < new Date(to) && Date.parse(to) - Date.parse(from) <= 62 * 24 * 60 * 60 * 1000),
+      "Khoảng thời gian không hợp lệ (tối đa 62 ngày).",
+    );
+    const extra: Prisma.InterviewWhereInput[] = [];
+    if (jobId) extra.push({ application: { jobId } });
+    if (interviewerId) {
+      const person = await this.repository.user.findFirst({
+        where: { id: interviewerId, ...(u.role === "ADMIN" ? {} : { groupId: u.groupId! }) },
+        select: { email: true },
+      });
+      extra.push(
+        person
+          ? { OR: [{ coordinatorId: interviewerId }, { attendees: { some: { email: { equals: person.email, mode: "insensitive" } } } }] }
+          : { id: { in: [] } },
+      );
+    }
+    if (extra.length) where.AND = [...(Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : []), ...extra];
+    if (from || to) where.startAt = { gte: from ? new Date(from) : undefined, lt: to ? new Date(to) : undefined };
     if (month) {
       const [year, index] = month.split("-").map(Number);
       const vietnamOffset = 7 * 60 * 60 * 1000;
@@ -578,29 +601,51 @@ export class InterviewService {
         organizer: { select: { fullName: true } },
         application: {
           select: {
+            id: true,
             ownerId: true,
             candidate: { select: { fullName: true, normalizedEmail: true } },
-            job: { select: { title: true } },
+            job: { select: { id: true, title: true, code: true } },
             jobGroup: { select: { group: { select: { name: true } } } },
           },
         },
       },
-      ...(includeTotal
-        ? {
-            skip: (pagination.page - 1) * pagination.limit,
-            take: pagination.limit,
-          }
-        : month
-          ? {}
-          : { take: 100 }),
-      orderBy: [{ startAt: month ? "asc" : "desc" }, { id: "asc" }],
-    });
+      skip: includeTotal ? (pagination.page - 1) * pagination.limit : 0,
+      take: includeTotal ? pagination.limit : month ? undefined : from ? 500 : 100,
+      orderBy: [{ startAt: month || from ? "asc" : "desc" }, { id: "asc" }],
+    }).then((found) => this.withRoundsAndNames(found));
     if (!includeTotal) return rows;
     const [data, total] = await Promise.all([
       rows,
       this.repository.interview.count({ where }),
     ]);
     return { data, meta: { ...pagination, total } };
+  }
+
+  /** Adds the round number per application and the names of attendees who are HireFlow users. */
+  private async withRoundsAndNames<
+    T extends { id: string; applicationId: string; startAt: Date; attendees: { email: string }[] },
+  >(rows: T[]) {
+    if (!rows.length) return [];
+    const [siblings, users] = await Promise.all([
+      this.repository.interview.findMany({
+        where: { applicationId: { in: [...new Set(rows.map((row) => row.applicationId))] }, status: { not: "CANCELLED" } },
+        select: { id: true, applicationId: true, startAt: true },
+        orderBy: [{ startAt: "asc" }, { id: "asc" }],
+      }),
+      this.repository.user.findMany({
+        where: { email: { in: [...new Set(rows.flatMap((row) => row.attendees.map((person) => person.email.toLowerCase())))], mode: "insensitive" } },
+        select: { email: true, fullName: true },
+      }),
+    ]);
+    const names = new Map(users.map((user) => [user.email.toLowerCase(), user.fullName]));
+    return rows.map((row) => {
+      const round = siblings.filter((item) => item.applicationId === row.applicationId).findIndex((item) => item.id === row.id) + 1;
+      return {
+        ...row,
+        round: round || null,
+        attendees: row.attendees.map((person) => ({ ...person, name: names.get(person.email.toLowerCase()) ?? null })),
+      };
+    });
   }
 
   private async assertInterviewCoordinator(
